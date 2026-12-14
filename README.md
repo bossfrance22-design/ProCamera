@@ -7,6 +7,9 @@
 
 **ProCamera** (`com.frances.procamera`) is an Android camera application built with **Kotlin**, **Jetpack Compose**, **CameraX**, and **Camera2 interop** for hands-on still photography and video recording. It pairs a live viewfinder with manual exposure and focus tools, lens-aware zoom controls, RAW capture support, real-time shooting aids, and custom presets.
 
+> [!IMPORTANT]
+> Before hitting that fork button, consider making a pull request instead :)
+
 ---
 
 ## Table of Contents
@@ -57,9 +60,3 @@
 
 - Availability of manual sensor controls (ISO/shutter), manual focus distance, multi-lens switching, and `RAW` (`.dng`) output depends on your device's Camera2 hardware level and individual sensor capabilities.
 - Use the **Info** screen in the top toolbar to inspect the camera characteristics and lenses detected on your device.
-
----
-
-## Contributing
-
-Before clicking that cute fork button, make a pull request instead 😊
