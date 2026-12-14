@@ -272,8 +272,28 @@ data class ManualSettings(
     val shutterT: Float = 0.5f,
     val manualFocus: Boolean = false,
     val focusDiopters: Float = 0f,
+    val focusPeaking: Boolean = false,
     val awbMode: Int = CameraMetadata.CONTROL_AWB_MODE_AUTO
 )
+
+data class PeakingMap(
+    val cols: Int = 0,
+    val rows: Int = 0,
+    val active: BooleanArray = BooleanArray(0)
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PeakingMap) return false
+        return cols == other.cols && rows == other.rows && active.contentEquals(other.active)
+    }
+
+    override fun hashCode(): Int {
+        var result = cols
+        result = 31 * result + rows
+        result = 31 * result + active.contentHashCode()
+        return result
+    }
+}
 
 class ManualCaps(
     val manualSensor: Boolean,
@@ -420,7 +440,7 @@ fun setScreenBrightness(context: Context, value: Float) {
 }
 
 // ---------------------------------------------------------------------------
-// Histogram computation
+// Histogram & Focus Peaking computation
 // ---------------------------------------------------------------------------
 
 fun computeHistogramBins(bitmap: Bitmap): IntArray {
@@ -451,6 +471,48 @@ fun computeHistogramBins(bitmap: Bitmap): IntArray {
         y += stepY
     }
     return bins
+}
+
+fun computeFocusPeakingMap(bitmap: Bitmap, edgeThreshold: Int = 26): PeakingMap {
+    val srcW = bitmap.width
+    val srcH = bitmap.height
+    if (srcW <= 1 || srcH <= 1) return PeakingMap()
+
+    val targetW = 160
+    val scale = targetW.toFloat() / srcW.toFloat()
+    val w = targetW
+    val h = max(2, (srcH * scale).roundToInt())
+
+    val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
+    val pixels = IntArray(w * h)
+    scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+    if (scaled !== bitmap) scaled.recycle()
+
+    val luma = IntArray(w * h)
+    for (i in pixels.indices) {
+        val c = pixels[i]
+        val r = (c ushr 16) and 0xFF
+        val g = (c ushr 8) and 0xFF
+        val b = c and 0xFF
+        luma[i] = ((0.2126f * r) + (0.7152f * g) + (0.0722f * b)).roundToInt()
+    }
+
+    val flags = BooleanArray(w * h)
+    for (y in 0 until h - 1) {
+        val rowOffset = y * w
+        val nextRowOffset = (y + 1) * w
+        for (x in 0 until w - 1) {
+            val idx = rowOffset + x
+            val cur = luma[idx]
+            val dx = abs(cur - luma[idx + 1])
+            val dy = abs(cur - luma[nextRowOffset + x])
+            if (max(dx, dy) >= edgeThreshold) {
+                flags[idx] = true
+            }
+        }
+    }
+
+    return PeakingMap(cols = w, rows = h, active = flags)
 }
 
 // ---------------------------------------------------------------------------
@@ -643,7 +705,6 @@ fun CameraScreen() {
             context.getSharedPreferences("procamera_settings", Context.MODE_PRIVATE)
         }
 
-        // Shutter sound helper
         val shutterSound = remember {
             MediaActionSound().apply {
                 load(MediaActionSound.SHUTTER_CLICK)
@@ -676,6 +737,7 @@ fun CameraScreen() {
                     shutterT = prefs.getFloat("m_shutter", 0.5f),
                     manualFocus = prefs.getBoolean("m_focus", false),
                     focusDiopters = prefs.getFloat("m_focusD", 0f),
+                    focusPeaking = prefs.getBoolean("m_peaking", false),
                     awbMode = prefs.getInt("m_awb", CameraMetadata.CONTROL_AWB_MODE_AUTO)
                 )
             )
@@ -690,6 +752,7 @@ fun CameraScreen() {
         var screenFlashing by remember { mutableStateOf(false) }
         var flashAnimNonce by remember { mutableIntStateOf(0) }
         var histogramBins by remember { mutableStateOf(IntArray(256)) }
+        var focusPeakingMap by remember { mutableStateOf(PeakingMap()) }
 
         // ----- Phone rotation -----
         var deviceRotation by remember { mutableIntStateOf(Surface.ROTATION_0) }
@@ -784,6 +847,7 @@ fun CameraScreen() {
                 .putFloat("m_shutter", manual.shutterT)
                 .putBoolean("m_focus", manual.manualFocus)
                 .putFloat("m_focusD", manual.focusDiopters)
+                .putBoolean("m_peaking", manual.focusPeaking)
                 .putInt("m_awb", manual.awbMode)
                 .apply()
         }
@@ -799,6 +863,22 @@ fun CameraScreen() {
                     histogramBins = computed
                 }
                 delay(250)
+            }
+        }
+
+        // Live focus peaking sampling from preview bitmap
+        LaunchedEffect(manual.focusPeaking, isRecording) {
+            while (manual.focusPeaking) {
+                val bmp = previewRef?.bitmap
+                if (bmp != null) {
+                    focusPeakingMap = withContext(Dispatchers.Default) {
+                        computeFocusPeakingMap(bmp)
+                    }
+                }
+                delay(150)
+            }
+            if (!manual.focusPeaking) {
+                focusPeakingMap = PeakingMap()
             }
         }
 
@@ -1130,6 +1210,14 @@ fun CameraScreen() {
 
                     // Grid lines
                     GridOverlay(grid, Modifier.fillMaxSize())
+
+                    // Focus peaking overlay
+                    if (manual.focusPeaking) {
+                        FocusPeakingOverlay(
+                            peakingMap = focusPeakingMap,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
 
                     // Live histogram overlay
                     if (showHistogram) {
@@ -1467,7 +1555,7 @@ fun CameraScreen() {
                         icon = Ico.PRO,
                         badge = "Pro",
                         open = openPanel == Panel.PRO,
-                        highlight = manual.manualExposure || manual.manualFocus ||
+                        highlight = manual.manualExposure || manual.manualFocus || manual.focusPeaking ||
                                 manual.awbMode != CameraMetadata.CONTROL_AWB_MODE_AUTO ||
                                 evIndex.roundToInt() != 0
                     ) { togglePanel(Panel.PRO) }
@@ -1558,7 +1646,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Dedicated RAW toggle popup (Off / RAW / RAW+JPEG)
                 TopPopup(openPanel == Panel.RAW) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         RawSaveMode.entries.forEach { mode ->
@@ -1825,6 +1912,39 @@ fun ToolIcon(
                 drawCircle(tint, radius = s * 0.38f, center = p(0.5f, 0.5f), style = stroke)
                 drawCircle(tint, radius = s * 0.05f, center = p(0.5f, 0.30f))
                 line(0.5f, 0.45f, 0.5f, 0.72f)
+            }
+        }
+    }
+}
+
+@Composable
+fun FocusPeakingOverlay(
+    peakingMap: PeakingMap,
+    modifier: Modifier = Modifier,
+    peakColor: Color = Color(0xFF00E5FF)
+) {
+    Canvas(modifier = modifier) {
+        val cols = peakingMap.cols
+        val rows = peakingMap.rows
+        val flags = peakingMap.active
+        if (cols <= 0 || rows <= 0 || flags.size != cols * rows) return@Canvas
+
+        val cellW = size.width / cols.toFloat()
+        val cellH = size.height / rows.toFloat()
+        val dotW = max(1.5.dp.toPx(), cellW)
+        val dotH = max(1.5.dp.toPx(), cellH)
+
+        for (y in 0 until rows) {
+            val rowOffset = y * cols
+            val top = y * cellH
+            for (x in 0 until cols) {
+                if (flags[rowOffset + x]) {
+                    drawRect(
+                        color = peakColor.copy(alpha = 0.85f),
+                        topLeft = Offset(x * cellW, top),
+                        size = GeoSize(dotW, dotH)
+                    )
+                }
             }
         }
     }
@@ -2350,6 +2470,10 @@ fun ProControls(
                     valueRange = 0f..caps.minFocus
                 )
             }
+        }
+
+        SwitchRow("Focus peaking", manual.focusPeaking) {
+            onManualChange(manual.copy(focusPeaking = it))
         }
 
         ProLabel("White balance")
