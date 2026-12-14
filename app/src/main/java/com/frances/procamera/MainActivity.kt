@@ -9,13 +9,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
+import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
 import android.view.OrientationEventListener
@@ -155,7 +166,6 @@ import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.max
-import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -220,13 +230,19 @@ enum class GridOption(val label: String) {
     CROSS("Center")
 }
 
+enum class RawSaveMode(val label: String) {
+    OFF("Off"),
+    RAW("RAW"),
+    RAW_JPEG("RAW+JPEG")
+}
+
 // Which popup is open (only one at a time)
-enum class Panel { NONE, RATIO, FLASH, TIMER, GRID, PRO, ZOOM }
+enum class Panel { NONE, RATIO, FLASH, TIMER, GRID, RAW, PRO, ZOOM }
 
 // The icons we draw ourselves
 enum class Ico {
     RATIO_4_3, RATIO_16_9, BOLT, BOLT_OFF, TORCH, TIMER, TIMER_OFF,
-    GRID, PRO, FLIP, PAUSE, PLAY, INFO
+    GRID, RAW, PRO, FLIP, PAUSE, PLAY, INFO
 }
 
 // How much the icons are turned to stay upright when the phone is rotated
@@ -235,9 +251,6 @@ val LocalDeviceRotation = compositionLocalOf { 0f }
 // The most recent photo/video, shown as the thumbnail
 data class LastMedia(val uri: Uri, val isVideo: Boolean)
 
-// One physical (or logical) rear/front camera = one "lens" for the zoom control.
-// relative = how much this lens zooms compared with the main lens (1.0 = main).
-// zoomMin/zoomMax = the zoom range of this camera on its own.
 data class LensInfo(
     val cameraId: String,
     val equivMm: Float,
@@ -246,15 +259,12 @@ data class LensInfo(
     val zoomMax: Float,
     val megapixels: Float
 ) {
-    // The part of the overall zoom axis (relative to the main lens) this camera covers
     val segMin: Float get() = relative * zoomMin
     val segMax: Float get() = relative * zoomMax
 }
 
-// A quick-jump button on the zoom panel
 data class ZoomStop(val z: Float, val label: String)
 
-// isoT and shutterT are slider positions from 0 to 1 (converted to real values later)
 data class ManualSettings(
     val manualExposure: Boolean = false,
     val isoT: Float = 0.25f,
@@ -264,7 +274,6 @@ data class ManualSettings(
     val awbMode: Int = CameraMetadata.CONTROL_AWB_MODE_AUTO
 )
 
-// What the phone's camera can actually do
 class ManualCaps(
     val manualSensor: Boolean,
     val isoLo: Int,
@@ -298,13 +307,11 @@ fun formatFocus(diopters: Float): String {
     return if (cm >= 100f) "%.1f m".format(cm / 100f) else "%.0f cm".format(cm)
 }
 
-// Reads an enum saved in SharedPreferences (falls back to the default)
 inline fun <reified T : Enum<T>> SharedPreferences.getEnum(key: String, default: T): T {
     val name = getString(key, null) ?: return default
     return enumValues<T>().firstOrNull { it.name == name } ?: default
 }
 
-// Flash modes that make sense for the current camera / mode
 fun normalizeFlash(f: FlashOption, front: Boolean, video: Boolean): FlashOption = when {
     video -> if (!front && f == FlashOption.TORCH) FlashOption.TORCH else FlashOption.OFF
     front -> if (f == FlashOption.OFF) FlashOption.OFF else FlashOption.ON
@@ -332,7 +339,6 @@ fun readManualCaps(camera: Camera): ManualCaps {
         CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
                 iso != null && exp != null
 
-    // Keep shutter between ~1/8000 s and 1 s so the slider stays useful
     val expLo = max(exp?.lower ?: 1_000_000L, 125_000L)
     val expHi = max(expLo, min(exp?.upper ?: 1_000_000L, 1_000_000_000L))
 
@@ -346,7 +352,23 @@ fun readManualCaps(camera: Camera): ManualCaps {
     )
 }
 
-// Sends the manual settings to the camera (applies to preview, photos AND video)
+@OptIn(ExperimentalCamera2Interop::class)
+fun isCameraRawSupported(context: Context, camId: String?): Boolean {
+    if (camId == null) return false
+    return try {
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        val c = manager.getCameraCharacteristics(camId)
+        val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList()
+            ?: emptyList()
+        val rawMap = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.RAW_SENSOR)
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps &&
+                rawMap != null && rawMap.isNotEmpty()
+    } catch (_: Exception) {
+        false
+    }
+}
+
 @OptIn(ExperimentalCamera2Interop::class)
 fun applyManualSettings(camera: Camera, s: ManualSettings) {
     val caps = readManualCaps(camera)
@@ -372,7 +394,6 @@ fun applyManualSettings(camera: Camera, s: ManualSettings) {
     Camera2CameraControl.from(camera.cameraControl).setCaptureRequestOptions(b.build())
 }
 
-// Exposure compensation (the simple +/- brightness slider)
 fun applyEv(camera: Camera, index: Int) {
     val st = camera.cameraInfo.exposureState
     if (!st.isExposureCompensationSupported) return
@@ -380,7 +401,6 @@ fun applyEv(camera: Camera, index: Int) {
     camera.cameraControl.setExposureCompensationIndex(index.coerceIn(r.lower, r.upper))
 }
 
-// Back camera flash: Off / Auto / On (fires with the photo) / Torch (stays lit)
 fun applyFlash(camera: Camera, imageCapture: ImageCapture?, option: FlashOption) {
     if (!camera.cameraInfo.hasFlashUnit()) return
     imageCapture?.flashMode = when (option) {
@@ -391,12 +411,45 @@ fun applyFlash(camera: Camera, imageCapture: ImageCapture?, option: FlashOption)
     camera.cameraControl.enableTorch(option == FlashOption.TORCH)
 }
 
-// Used for the front camera "screen flash". -1f gives control back to the system.
 fun setScreenBrightness(context: Context, value: Float) {
     val window = (context as? ComponentActivity)?.window ?: return
     val lp = window.attributes
     lp.screenBrightness = value
     window.attributes = lp
+}
+
+// ---------------------------------------------------------------------------
+// Histogram computation
+// ---------------------------------------------------------------------------
+
+fun computeHistogramBins(bitmap: Bitmap): IntArray {
+    val bins = IntArray(256)
+    val w = bitmap.width
+    val h = bitmap.height
+    if (w <= 0 || h <= 0) return bins
+
+    val stepX = max(1, w / 160)
+    val stepY = max(1, h / 120)
+    val pixels = IntArray(w)
+
+    var y = 0
+    while (y < h) {
+        bitmap.getPixels(pixels, 0, w, 0, y, w, 1)
+        var x = 0
+        while (x < w) {
+            val c = pixels[x]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val luma = ((0.2126f * r) + (0.7152f * g) + (0.0722f * b))
+                .roundToInt()
+                .coerceIn(0, 255)
+            bins[luma]++
+            x += stepX
+        }
+        y += stepY
+    }
+    return bins
 }
 
 // ---------------------------------------------------------------------------
@@ -406,7 +459,6 @@ fun setScreenBrightness(context: Context, value: Float) {
 @OptIn(ExperimentalCamera2Interop::class)
 fun cameraIdOf(camera: Camera): String = Camera2CameraInfo.from(camera.cameraInfo).cameraId
 
-// Looks at every camera CameraX can use and works out what each lens is.
 @OptIn(ExperimentalCamera2Interop::class)
 fun discoverLenses(provider: ProcessCameraProvider, front: Boolean): List<LensInfo> {
     val wanted = if (front)
@@ -428,7 +480,6 @@ fun discoverLenses(provider: ProcessCameraProvider, front: Boolean): List<LensIn
         val pixels = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
         val mp = if (pixels != null) pixels.width.toFloat() * pixels.height / 1_000_000f else 0f
 
-        // Focal length in "35 mm equivalent", using the lens closest to a normal main lens (25 mm)
         val crop = 43.27f / hypot(sensor.width, sensor.height)
         val equiv = focals.map { it * crop }.minByOrNull { abs(ln(it / 25f)) } ?: continue
 
@@ -451,10 +502,7 @@ fun discoverLenses(provider: ProcessCameraProvider, front: Boolean): List<LensIn
         )
     }
 
-    // Ignore tiny helper cameras (2 MP macro / depth sensors)
     val usable = raw.filter { it.megapixels >= 2.5f }.ifEmpty { raw }
-
-    // The "main" lens is the one closest to a normal 25 mm view. Zoom 1.0x = main.
     val main = usable.minByOrNull { abs(ln(it.equivMm / 25f)) } ?: return emptyList()
 
     val withRelative = usable
@@ -463,7 +511,6 @@ fun discoverLenses(provider: ProcessCameraProvider, front: Boolean): List<LensIn
         }
         .sortedBy { it.relative }
 
-    // If two cameras look the same, keep the one that can zoom more
     val result = ArrayList<LensInfo>()
     for (lens in withRelative) {
         val last = result.lastOrNull()
@@ -478,21 +525,17 @@ fun discoverLenses(provider: ProcessCameraProvider, front: Boolean): List<LensIn
     return result
 }
 
-// Chooses which camera should be running for a given zoom level
 fun pickLens(lenses: List<LensInfo>, z: Float): LensInfo? {
     if (lenses.isEmpty()) return null
     val inRange = lenses.filter { z >= it.segMin * 0.99f && z <= it.segMax * 1.01f }
     val pool = inRange.ifEmpty { lenses }
 
-    // A camera that already covers wide angles (0.5x / 0.6x) switches lenses by itself
     pool.filter { it.zoomMin < 0.99f }.maxByOrNull { it.segMax }?.let { return it }
 
-    // Otherwise: the most zoomed-in lens that doesn't need to zoom "out"
     val notTooWide = pool.filter { it.relative <= z * 1.02f }
     return notTooWide.maxByOrNull { it.relative } ?: pool.minByOrNull { it.relative }
 }
 
-// Snap numbers like 2.8 to the names phones use (3x), if they're close
 fun niceZoom(v: Float): Float {
     val nice = listOf(0.5f, 0.6f, 1f, 2f, 3f, 4f, 5f, 6f, 8f, 10f)
     val n = nice.minByOrNull { abs(ln(v / it)) } ?: return v
@@ -519,7 +562,6 @@ fun buildStops(lenses: List<LensInfo>, gMin: Float, gMax: Float): List<ZoomStop>
     return stops.sortedBy { it.z }
 }
 
-// The slider works on a log scale so 0.5x -> 1x feels the same as 5x -> 10x
 fun zoomToT(z: Float, gMin: Float, gMax: Float): Float {
     if (gMax <= gMin) return 0f
     return (ln(z / gMin) / ln(gMax / gMin)).coerceIn(0f, 1f)
@@ -542,7 +584,6 @@ fun lensSummary(lenses: List<LensInfo>): String {
     return sb.toString()
 }
 
-// Picks the camera to open: default front/back, or one specific lens by id
 @OptIn(ExperimentalCamera2Interop::class)
 fun buildSelector(useFront: Boolean, lensId: String?): CameraSelector {
     val base = if (useFront)
@@ -601,6 +642,16 @@ fun CameraScreen() {
             context.getSharedPreferences("procamera_settings", Context.MODE_PRIVATE)
         }
 
+        // Shutter sound helper
+        val shutterSound = remember {
+            MediaActionSound().apply {
+                load(MediaActionSound.SHUTTER_CLICK)
+            }
+        }
+        DisposableEffect(shutterSound) {
+            onDispose { shutterSound.release() }
+        }
+
         // ----- Settings that are remembered between launches -----
         var ratio by remember { mutableStateOf(prefs.getEnum("ratio", CameraRatio.R4_3)) }
         var videoQ by remember { mutableStateOf(prefs.getEnum("videoQ", VideoQ.FHD)) }
@@ -608,6 +659,8 @@ fun CameraScreen() {
         var useFront by remember { mutableStateOf(prefs.getBoolean("useFront", false)) }
         var timerSecs by remember { mutableIntStateOf(prefs.getInt("timerSecs", 0)) }
         var grid by remember { mutableStateOf(prefs.getEnum("grid", GridOption.OFF)) }
+        var showHistogram by remember { mutableStateOf(prefs.getBoolean("showHistogram", true)) }
+        var rawMode by remember { mutableStateOf(prefs.getEnum("rawMode", RawSaveMode.OFF)) }
         var flash by remember {
             mutableStateOf(
                 normalizeFlash(prefs.getEnum("flash", FlashOption.OFF), useFront, isVideo)
@@ -634,8 +687,10 @@ fun CameraScreen() {
         var camera by remember { mutableStateOf<Camera?>(null) }
         var previewRef by remember { mutableStateOf<PreviewView?>(null) }
         var screenFlashing by remember { mutableStateOf(false) }
+        var flashAnimNonce by remember { mutableIntStateOf(0) }
+        var histogramBins by remember { mutableStateOf(IntArray(256)) }
 
-        // ----- Phone rotation (photos/videos are saved rotated to match) -----
+        // ----- Phone rotation -----
         var deviceRotation by remember { mutableIntStateOf(Surface.ROTATION_0) }
         val iconRotation by animateFloatAsState(
             targetValue = when (deviceRotation) {
@@ -648,13 +703,17 @@ fun CameraScreen() {
         )
 
         // ----- Zoom / lenses -----
-        // zoom = overall zoom, where 1.0 = the main lens (0.5 = ultrawide, 3.0 = a 3x lens ...)
         var zoom by remember { mutableFloatStateOf(1f) }
         var lenses by remember { mutableStateOf<List<LensInfo>>(emptyList()) }
-        var lensId by remember { mutableStateOf<String?>(null) }      // camera we ask for
-        var activeCamId by remember { mutableStateOf<String?>(null) } // camera that is running
+        var lensId by remember { mutableStateOf<String?>(null) }
+        var activeCamId by remember { mutableStateOf<String?>(null) }
         var switching by remember { mutableStateOf(false) }
         var zoomAnimJob by remember { mutableStateOf<Job?>(null) }
+
+        val rawSupportedOnActive = remember(activeCamId, useFront, isVideo) {
+            !isVideo && isCameraRawSupported(context, activeCamId)
+        }
+        val effectiveRawMode = if (rawSupportedOnActive) rawMode else RawSaveMode.OFF
 
         // ----- Video state -----
         var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
@@ -674,7 +733,7 @@ fun CameraScreen() {
         var shutterDragPx by remember { mutableFloatStateOf(0f) }
         var lastMedia by remember { mutableStateOf<LastMedia?>(null) }
 
-        // ----- Transition animation state (blur / flip) -----
+        // ----- Transition animation state -----
         var freeze by remember { mutableStateOf<ImageBitmap?>(null) }
         var flipping by remember { mutableStateOf(false) }
         var transitionJob by remember { mutableStateOf<Job?>(null) }
@@ -683,7 +742,6 @@ fun CameraScreen() {
         val freezeBlur = remember { Animatable(0f) }
         val flipAngle = remember { Animatable(0f) }
 
-        // Video is always shown/recorded in 16:9
         val shownRatio = if (isVideo) CameraRatio.R16_9 else ratio
         val animatedRatio by animateFloatAsState(
             targetValue = shownRatio.portraitRatio,
@@ -698,7 +756,6 @@ fun CameraScreen() {
         val hasFlashUnit = camera?.cameraInfo?.hasFlashUnit() == true
         val flashAvailable = if (isVideo) hasFlashUnit else (useFront || hasFlashUnit)
 
-        // Overall zoom range (used by the zoom panel)
         val gMin = lenses.minOfOrNull { it.segMin }
             ?: camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f
         val gMax = (lenses.maxOfOrNull { it.segMax }
@@ -707,9 +764,8 @@ fun CameraScreen() {
 
         // ----- Effects -----
 
-        // Remember the settings for next time
         LaunchedEffect(
-            ratio, videoQ, isVideo, useFront, timerSecs, grid, flash, evIndex, manual
+            ratio, videoQ, isVideo, useFront, timerSecs, grid, showHistogram, rawMode, flash, evIndex, manual
         ) {
             prefs.edit()
                 .putString("ratio", ratio.name)
@@ -718,6 +774,8 @@ fun CameraScreen() {
                 .putBoolean("useFront", useFront)
                 .putInt("timerSecs", timerSecs)
                 .putString("grid", grid.name)
+                .putBoolean("showHistogram", showHistogram)
+                .putString("rawMode", rawMode.name)
                 .putString("flash", flash.name)
                 .putFloat("evIndex", evIndex)
                 .putBoolean("m_exp", manual.manualExposure)
@@ -729,7 +787,20 @@ fun CameraScreen() {
                 .apply()
         }
 
-        // Recording timer (stops counting while paused)
+        // Live luminance histogram sampling from preview bitmap
+        LaunchedEffect(showHistogram, isRecording) {
+            while (showHistogram) {
+                val bmp = previewRef?.bitmap
+                if (bmp != null) {
+                    val computed = withContext(Dispatchers.Default) {
+                        computeHistogramBins(bmp)
+                    }
+                    histogramBins = computed
+                }
+                delay(250)
+            }
+        }
+
         LaunchedEffect(isRecording) {
             recordSeconds = 0
             while (isRecording) {
@@ -738,24 +809,21 @@ fun CameraScreen() {
             }
         }
 
-        // Load the latest photo/video once at start
         LaunchedEffect(Unit) {
             lastMedia = withContext(Dispatchers.IO) { queryLatestMedia(context) }
         }
 
-        // Find out which lenses this phone has (again whenever front/back changes)
         LaunchedEffect(useFront) {
             lenses = withContext(Dispatchers.IO) {
                 try {
                     val provider = ProcessCameraProvider.getInstance(context).get()
                     discoverLenses(provider, useFront)
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     emptyList()
                 }
             }
         }
 
-        // Ask for the microphone when we are in video mode
         LaunchedEffect(isVideo) {
             if (isVideo && ContextCompat.checkSelfPermission(
                     context, Manifest.permission.RECORD_AUDIO
@@ -765,7 +833,6 @@ fun CameraScreen() {
             }
         }
 
-        // Watch how the phone is held (the screen stays portrait, the output rotates)
         DisposableEffect(Unit) {
             val listener = object : OrientationEventListener(context) {
                 override fun onOrientationChanged(orientation: Int) {
@@ -782,7 +849,6 @@ fun CameraScreen() {
             onDispose { listener.disable() }
         }
 
-        // Tell the camera how the phone is held, so files are saved with the same rotation
         LaunchedEffect(deviceRotation, imageCapture, videoCapture) {
             imageCapture?.targetRotation = deviceRotation
             if (!isRecording) videoCapture?.targetRotation = deviceRotation
@@ -794,8 +860,11 @@ fun CameraScreen() {
             openPanel = if (openPanel == p) Panel.NONE else p
         }
 
-        // Freeze the current frame and blur it (and flip it, if switching cameras)
-        // BEFORE the camera restarts. Call this right before changing ratio/camera/mode/lens.
+        fun playShutterFeedback() {
+            shutterSound.play(MediaActionSound.SHUTTER_CLICK)
+            flashAnimNonce++
+        }
+
         fun beginTransition(flip: Boolean) {
             timerJob?.cancel()
             countdown = 0
@@ -810,7 +879,6 @@ fun CameraScreen() {
                 launch { freezeBlur.animateTo(if (flip) 10f else 22f, tween(220)) }
                 if (flip) flipAngle.animateTo(90f, tween(220, easing = FastOutLinearInEasing))
             }
-            // Safety net: never leave the frozen frame on screen forever
             failsafeJob?.cancel()
             failsafeJob = scope.launch {
                 delay(3500)
@@ -820,7 +888,6 @@ fun CameraScreen() {
             }
         }
 
-        // Sets the overall zoom. If another lens fits better, switches to that lens.
         fun applyZoom(requested: Float) {
             val lo = lenses.minOfOrNull { it.segMin }
                 ?: camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f
@@ -829,7 +896,6 @@ fun CameraScreen() {
 
             val active = lenses.firstOrNull { it.cameraId == activeCamId }
             var z = requested.coerceIn(lo, max(lo, hi))
-            // A recording can't change lens halfway through, so stay inside the current lens
             if (isRecording && active != null) z = z.coerceIn(active.segMin, active.segMax)
             zoom = z
 
@@ -843,7 +909,6 @@ fun CameraScreen() {
                     switching = true
                     beginTransition(false)
                     lensId = target.cameraId
-                    // Safety: never get stuck in "switching"
                     scope.launch {
                         delay(4000)
                         switching = false
@@ -859,7 +924,6 @@ fun CameraScreen() {
             cam.cameraControl.setZoomRatio((z / rel).coerceIn(camMin, max(camMin, camMax)))
         }
 
-        // Smoothly glide the zoom to a target (used by the quick-jump buttons)
         fun animateZoomTo(target: Float) {
             zoomAnimJob?.cancel()
             val start = zoom
@@ -871,7 +935,40 @@ fun CameraScreen() {
             }
         }
 
-        // One photo, or start recording
+        fun capturePhotoWithRawMode(
+            cap: ImageCapture,
+            mode: RawSaveMode,
+            mirror: Boolean,
+            toast: Boolean = true,
+            onDone: (Uri?) -> Unit
+        ) {
+            playShutterFeedback()
+            val targetCamId = activeCamId
+            if (mode == RawSaveMode.RAW || mode == RawSaveMode.RAW_JPEG) {
+                if (targetCamId != null && isCameraRawSupported(context, targetCamId)) {
+                    scope.launch {
+                        val savedUri = captureRawAndOrJpeg(
+                            context = context,
+                            cameraId = targetCamId,
+                            mode = mode,
+                            manual = manual,
+                            evIndex = evIndex.roundToInt(),
+                            toast = toast
+                        )
+                        onDone(savedUri)
+                    }
+                    return
+                } else if (toast) {
+                    Toast.makeText(
+                        context,
+                        "RAW not supported on this lens; saving JPEG",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            takePhoto(context, cap, mirror = mirror, toast = toast, onDone = onDone)
+        }
+
         fun doCapture() {
             if (isVideo) {
                 val vc = videoCapture ?: return
@@ -889,36 +986,31 @@ fun CameraScreen() {
             } else {
                 val cap = imageCapture ?: return
                 if (useFront && flash == FlashOption.ON) {
-                    // Screen flash: light up the screen, wait, shoot, restore
                     scope.launch {
                         screenFlashing = true
                         setScreenBrightness(context, 1f)
                         delay(400)
-                        takePhoto(context, cap, mirror = true) { uri ->
+                        capturePhotoWithRawMode(cap, effectiveRawMode, mirror = true) { uri ->
                             screenFlashing = false
                             setScreenBrightness(context, -1f)
                             if (uri != null) lastMedia = LastMedia(uri, false)
                         }
                     }
                 } else {
-                    takePhoto(context, cap, mirror = useFront) { uri ->
+                    capturePhotoWithRawMode(cap, effectiveRawMode, mirror = useFront) { uri ->
                         if (uri != null) lastMedia = LastMedia(uri, false)
                     }
                 }
             }
         }
 
-        // A normal tap on the shutter (handles cancel, stop, timer and single shots)
         fun onShutterTap() {
             when {
-                // Tapping during a countdown cancels it
                 countdown > 0 -> {
                     timerJob?.cancel()
                     countdown = 0
                 }
-                // Stop an ongoing recording right away
                 isVideo && isRecording -> recording?.stop()
-                // Self-timer
                 timerSecs > 0 -> {
                     timerJob = scope.launch {
                         for (i in timerSecs downTo 1) {
@@ -933,7 +1025,6 @@ fun CameraScreen() {
             }
         }
 
-        // Burst: keep taking photos, one after another, until the finger is released
         fun startBurst() {
             val cap = imageCapture ?: return
             if (isVideo || countdown > 0 || bursting) return
@@ -943,6 +1034,7 @@ fun CameraScreen() {
             burstJob?.cancel()
             burstJob = scope.launch {
                 while (isActive) {
+                    playShutterFeedback()
                     val uri = takePhotoSuspend(context, cap, mirror = useFront)
                     if (uri != null) {
                         burstCount++
@@ -981,7 +1073,6 @@ fun CameraScreen() {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
 
                 // ----- PREVIEW AREA -----
-                // Everything in here shares the same size, so tap positions line up.
                 Box(
                     Modifier
                         .align(Alignment.Center)
@@ -1002,21 +1093,18 @@ fun CameraScreen() {
                             previewRef = pv
                             activeCamId = cameraIdOf(cam)
                             focusTap = null
-                            // Give the freshly started camera your remembered settings
                             applyEv(cam, evIndex.roundToInt())
                             applyManualSettings(cam, manual)
                             applyFlash(cam, photo, flash)
                             applyZoom(zoom)
                         },
                         onStreaming = { pv ->
-                            // The new camera is showing frames: reveal it
                             failsafeJob?.cancel()
                             switching = false
                             if (freeze != null) {
                                 scope.launch {
                                     transitionJob?.join()
                                     if (flipping) {
-                                        // Swing the new camera's first frame into view
                                         pv.bitmap?.let { freeze = it.asImageBitmap() }
                                         flipAngle.snapTo(-90f)
                                         freezeBlur.snapTo(10f)
@@ -1035,13 +1123,29 @@ fun CameraScreen() {
                                     flipAngle.snapTo(0f)
                                 }
                             }
-                            // If the zoom moved while we were switching lens, catch up now
                             applyZoom(zoom)
                         }
                     )
 
                     // Grid lines
                     GridOverlay(grid, Modifier.fillMaxSize())
+
+                    // Live histogram overlay
+                    if (showHistogram) {
+                        HistogramOverlay(
+                            bins = histogramBins,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(12.dp)
+                                .size(width = 128.dp, height = 64.dp)
+                        )
+                    }
+
+                    // Shutter flash animation overlay
+                    ShutterFlashAnimation(
+                        nonce = flashAnimNonce,
+                        modifier = Modifier.fillMaxSize()
+                    )
 
                     // Touch layer: tap to focus + pinch to zoom
                     Box(
@@ -1100,7 +1204,6 @@ fun CameraScreen() {
 
                 // ----- BOTTOM CONTROLS -----
 
-                // Gallery thumbnail (bottom left)
                 GalleryThumb(
                     media = lastMedia,
                     onClick = { lastMedia?.let { openMedia(context, it) } },
@@ -1111,7 +1214,6 @@ fun CameraScreen() {
                         .size(56.dp)
                 )
 
-                // Flip camera (bottom right) - becomes Pause / Resume while recording
                 if (isRecording) {
                     RoundIconButton(
                         icon = if (isPaused) Ico.PLAY else Ico.PAUSE,
@@ -1133,7 +1235,6 @@ fun CameraScreen() {
                     ) {
                         openPanel = Panel.NONE
                         beginTransition(true)
-                        // The other side of the phone has different lenses: start fresh
                         zoom = 1f
                         lensId = null
                         activeCamId = null
@@ -1144,7 +1245,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Photo / Video selector
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1176,7 +1276,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Zoom button (just above Photo / Video): shows the current zoom
                 if (gMax > gMin * 1.05f) {
                     SmallButton(
                         label = formatZoom(zoom),
@@ -1190,7 +1289,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Hint for burst mode
                 if (!isVideo && !bursting && !isRecording) {
                     Text(
                         text = "››",
@@ -1204,7 +1302,6 @@ fun CameraScreen() {
                     )
                 }
 
-                // Shutter: tap = photo / record. Slide right and hold = burst.
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1260,7 +1357,7 @@ fun CameraScreen() {
                     )
                 }
 
-                // ----- OUTSIDE-TAP LAYER: tapping anywhere else closes the open popup -----
+                // ----- OUTSIDE-TAP LAYER -----
                 if (openPanel != Panel.NONE) {
                     Box(
                         Modifier
@@ -1271,7 +1368,6 @@ fun CameraScreen() {
                     )
                 }
 
-                // Zoom popup (lens buttons + slider)
                 AnimatedVisibility(
                     visible = openPanel == Panel.ZOOM,
                     enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
@@ -1296,7 +1392,6 @@ fun CameraScreen() {
                     )
                 }
 
-                // Camera info screen (tap anywhere on it to close)
                 if (showInfo) {
                     Text(
                         text = remember(lenses) {
@@ -1320,7 +1415,7 @@ fun CameraScreen() {
                         .align(Alignment.TopCenter)
                         .fillMaxWidth()
                         .statusBarsPadding()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     ToolButton(
@@ -1353,10 +1448,18 @@ fun CameraScreen() {
                     ) { togglePanel(Panel.TIMER) }
 
                     ToolButton(
+                        icon = Ico.RAW,
+                        badge = effectiveRawMode.label,
+                        open = openPanel == Panel.RAW,
+                        highlight = effectiveRawMode != RawSaveMode.OFF,
+                        enabled = rawSupportedOnActive && !isRecording
+                    ) { togglePanel(Panel.RAW) }
+
+                    ToolButton(
                         icon = Ico.GRID,
                         badge = grid.label,
                         open = openPanel == Panel.GRID,
-                        highlight = grid != GridOption.OFF
+                        highlight = grid != GridOption.OFF || showHistogram
                     ) { togglePanel(Panel.GRID) }
 
                     ToolButton(
@@ -1380,7 +1483,6 @@ fun CameraScreen() {
 
                 // ----- TOP POPUPS -----
 
-                // Ratio (photo) or video quality
                 TopPopup(openPanel == Panel.RATIO) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (isVideo) {
@@ -1411,7 +1513,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Flash
                 TopPopup(openPanel == Panel.FLASH) {
                     val options = when {
                         isVideo -> listOf(FlashOption.OFF, FlashOption.TORCH)
@@ -1441,7 +1542,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Timer
                 TopPopup(openPanel == Panel.TIMER) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(0 to "Off", 3 to "3 s", 10 to "10 s").forEach { (secs, label) ->
@@ -1457,22 +1557,45 @@ fun CameraScreen() {
                     }
                 }
 
-                // Grid
-                TopPopup(openPanel == Panel.GRID) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        GridOption.entries.forEach { g ->
-                            OptionChip(Ico.GRID, g.label, g == grid) {
-                                grid = g
+                // Dedicated RAW toggle popup (Off / RAW / RAW+JPEG)
+                TopPopup(openPanel == Panel.RAW) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        RawSaveMode.entries.forEach { mode ->
+                            OptionChip(
+                                icon = Ico.RAW,
+                                label = mode.label,
+                                selected = mode == rawMode
+                            ) {
+                                rawMode = mode
                                 openPanel = Panel.NONE
                             }
                         }
                     }
                 }
 
-                // Pro controls
+                TopPopup(openPanel == Panel.GRID) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            GridOption.entries.forEach { g ->
+                                OptionChip(Ico.GRID, g.label, g == grid) {
+                                    grid = g
+                                    openPanel = Panel.NONE
+                                }
+                            }
+                        }
+                        OptionChip(
+                            icon = Ico.INFO,
+                            label = if (showHistogram) "Histogram: On" else "Histogram: Off",
+                            selected = showHistogram
+                        ) {
+                            showHistogram = !showHistogram
+                        }
+                    }
+                }
+
                 TopPopup(openPanel == Panel.PRO) {
                     camera?.let { cam ->
                         ProControls(
@@ -1497,7 +1620,6 @@ fun CameraScreen() {
 
                 // ----- STATUS TEXT -----
 
-                // Recording timer (top center, under the toolbar)
                 if (isRecording) {
                     Text(
                         text = (if (isPaused) "PAUSED  " else "● REC  ") +
@@ -1513,7 +1635,6 @@ fun CameraScreen() {
                     )
                 }
 
-                // Big countdown number for the self-timer
                 if (countdown > 0) {
                     AnimatedContent(
                         targetState = countdown,
@@ -1533,7 +1654,6 @@ fun CameraScreen() {
                     }
                 }
 
-                // Burst counter
                 if (bursting) {
                     Text(
                         text = "$burstCount",
@@ -1560,10 +1680,9 @@ fun CameraScreen() {
 }
 
 // ---------------------------------------------------------------------------
-// Icons and small reusable pieces
+// Icons and reusable overlays
 // ---------------------------------------------------------------------------
 
-// All icons are drawn here, so no extra libraries are needed
 @Composable
 fun ToolIcon(
     kind: Ico,
@@ -1657,6 +1776,21 @@ fun ToolIcon(
                 line(0.12f, 0.373f, 0.88f, 0.373f)
                 line(0.12f, 0.627f, 0.88f, 0.627f)
             }
+            Ico.RAW -> {
+                frame(0.10f, 0.22f, 0.80f, 0.56f)
+                line(0.28f, 0.62f, 0.28f, 0.38f)
+                drawArc(
+                    color = tint,
+                    startAngle = -90f,
+                    sweepAngle = 180f,
+                    useCenter = false,
+                    topLeft = p(0.20f, 0.38f),
+                    size = GeoSize(s * 0.18f, s * 0.14f),
+                    style = stroke
+                )
+                line(0.52f, 0.62f, 0.62f, 0.38f)
+                line(0.62f, 0.38f, 0.72f, 0.62f)
+            }
             Ico.PRO -> {
                 line(0.10f, 0.25f, 0.90f, 0.25f)
                 line(0.10f, 0.50f, 0.90f, 0.50f)
@@ -1695,7 +1829,68 @@ fun ToolIcon(
     }
 }
 
-// A button for the top toolbar: icon + small label under it
+@Composable
+fun ShutterFlashAnimation(nonce: Int, modifier: Modifier = Modifier) {
+    val flashAlpha = remember { Animatable(0f) }
+
+    LaunchedEffect(nonce) {
+        if (nonce > 0) {
+            flashAlpha.snapTo(0.75f)
+            flashAlpha.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 150)
+            )
+        }
+    }
+
+    if (flashAlpha.value > 0.005f) {
+        Box(
+            modifier = modifier.background(Color.White.copy(alpha = flashAlpha.value))
+        )
+    }
+}
+
+@Composable
+fun HistogramOverlay(bins: IntArray, modifier: Modifier = Modifier) {
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color.Black.copy(alpha = 0.55f))
+            .border(1.dp, Color.White.copy(alpha = 0.25f), RoundedCornerShape(8.dp))
+            .padding(4.dp)
+    ) {
+        if (bins.size != 256) return@Canvas
+        val peak = bins.maxOrNull()?.coerceAtLeast(1) ?: 1
+        val w = size.width
+        val h = size.height
+        val step = w / 255f
+
+        val fillPath = Path().apply {
+            moveTo(0f, h)
+            for (i in 0 until 256) {
+                val norm = (bins[i].toFloat() / peak).coerceIn(0f, 1f)
+                val x = i * step
+                val y = h - (norm * h * 0.92f)
+                lineTo(x, y)
+            }
+            lineTo(w, h)
+            close()
+        }
+
+        val strokePath = Path().apply {
+            for (i in 0 until 256) {
+                val norm = (bins[i].toFloat() / peak).coerceIn(0f, 1f)
+                val x = i * step
+                val y = h - (norm * h * 0.92f)
+                if (i == 0) moveTo(x, y) else lineTo(x, y)
+            }
+        }
+
+        drawPath(fillPath, color = Color.White.copy(alpha = 0.28f))
+        drawPath(strokePath, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 1.2.dp.toPx()))
+    }
+}
+
 @Composable
 fun ToolButton(
     icon: Ico,
@@ -1713,8 +1908,8 @@ fun ToolButton(
                 if (open) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.5f)
             )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-            .widthIn(min = 38.dp),
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .widthIn(min = 36.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         ToolIcon(icon, tint = if (highlight) Color(0xFFFFD54F) else Color.White)
@@ -1722,7 +1917,6 @@ fun ToolButton(
     }
 }
 
-// A round icon-only button (flip camera, pause)
 @Composable
 fun RoundIconButton(
     icon: Ico,
@@ -1742,7 +1936,6 @@ fun RoundIconButton(
     }
 }
 
-// A choice inside a popup (icon + label)
 @Composable
 fun OptionChip(icon: Ico, label: String, selected: Boolean, onClick: () -> Unit) {
     Row(
@@ -1759,7 +1952,6 @@ fun OptionChip(icon: Ico, label: String, selected: Boolean, onClick: () -> Unit)
     }
 }
 
-// A popup that slides down from under the toolbar
 @Composable
 fun BoxScope.TopPopup(visible: Boolean, content: @Composable () -> Unit) {
     AnimatedVisibility(
@@ -1803,7 +1995,6 @@ fun SmallButton(
     }
 }
 
-// Lens buttons (0.5x, 1x, 3x ...) plus a smooth zoom slider
 @Composable
 fun ZoomPanel(
     zoom: Float,
@@ -1847,7 +2038,6 @@ fun ZoomPanel(
     }
 }
 
-// Yellow ring that pops in where you tapped to focus
 @Composable
 fun FocusRing(center: Offset, nonce: Int) {
     val scale = remember(nonce) { Animatable(1.6f) }
@@ -1874,7 +2064,6 @@ fun FocusRing(center: Offset, nonce: Int) {
     )
 }
 
-// Composition guide lines
 @Composable
 fun GridOverlay(option: GridOption, modifier: Modifier = Modifier) {
     Crossfade(
@@ -1918,7 +2107,6 @@ fun GridOverlay(option: GridOption, modifier: Modifier = Modifier) {
     }
 }
 
-// Small preview of your last photo/video. Tap to open it.
 @Composable
 fun GalleryThumb(media: LastMedia?, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val context = LocalContext.current
@@ -1932,14 +2120,13 @@ fun GalleryThumb(media: LastMedia?, onClick: () -> Unit, modifier: Modifier = Mo
                     context.contentResolver
                         .loadThumbnail(media.uri, Size(256, 256), null)
                         .asImageBitmap()
-                } catch (e: Exception) {
+                } catch (_: Exception) {
                     null
                 }
             }
         }
     }
 
-    // Little "pop" whenever a new photo/video arrives
     val pop = remember { Animatable(1f) }
     LaunchedEffect(media?.uri) {
         pop.snapTo(0.6f)
@@ -1990,7 +2177,6 @@ fun CameraPreview(
     val context = LocalContext.current
     val lifecycleOwner = context as ComponentActivity
 
-    // key(...) rebuilds the camera whenever any of these change
     key(ratio, useFront, isVideo, videoQuality, lensId) {
         AndroidView(
             modifier = modifier,
@@ -2019,7 +2205,6 @@ fun CameraPreview(
                     val useCases: Array<UseCase>
 
                     if (isVideo) {
-                        // VIDEO MODE: preview + video recorder
                         val recorder = Recorder.Builder()
                             .setQualitySelector(
                                 QualitySelector.from(
@@ -2036,7 +2221,6 @@ fun CameraPreview(
                         videoCase = vc
                         useCases = arrayOf(preview, vc)
                     } else {
-                        // PHOTO MODE: preview + photo capture
                         val ic = ImageCapture.Builder()
                             .setResolutionSelector(selector)
                             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
@@ -2046,14 +2230,13 @@ fun CameraPreview(
                         useCases = arrayOf(preview, ic)
                     }
 
-                    // Try the requested lens; if this phone refuses, use the default camera
                     val camera = try {
                         provider.bindToLifecycle(
                             lifecycleOwner,
                             buildSelector(useFront, lensId),
                             *useCases
                         )
-                    } catch (e: IllegalArgumentException) {
+                    } catch (_: IllegalArgumentException) {
                         provider.bindToLifecycle(
                             lifecycleOwner,
                             buildSelector(useFront, null),
@@ -2063,7 +2246,6 @@ fun CameraPreview(
 
                     onCameraReady(camera, photoCase, videoCase, previewView)
 
-                    // Tell the screen when the first real frame arrives
                     var notified = false
                     previewView.previewStreamState.observe(lifecycleOwner) { state ->
                         if (state == PreviewView.StreamState.STREAMING && !notified) {
@@ -2125,7 +2307,6 @@ fun ProControls(
             .heightIn(max = 320.dp)
             .verticalScroll(rememberScrollState())
     ) {
-        // ----- Exposure -----
         if (caps.manualSensor) {
             SwitchRow("Manual exposure (ISO + shutter)", manual.manualExposure) {
                 onManualChange(manual.copy(manualExposure = it))
@@ -2156,7 +2337,6 @@ fun ProControls(
             )
         }
 
-        // ----- Focus -----
         if (caps.manualFocus) {
             SwitchRow("Manual focus", manual.manualFocus) {
                 onManualChange(manual.copy(manualFocus = it))
@@ -2171,7 +2351,6 @@ fun ProControls(
             }
         }
 
-        // ----- White balance -----
         ProLabel("White balance")
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2194,7 +2373,6 @@ fun ProControls(
             }
         }
 
-        // ----- Reset -----
         SmallButton(
             label = "Reset to auto",
             modifier = Modifier.padding(top = 8.dp)
@@ -2269,7 +2447,7 @@ fun buildCameraInfo(context: Context): String {
 }
 
 // ---------------------------------------------------------------------------
-// Taking photos
+// Taking photos (JPEG + RAW / RAW&JPEG)
 // ---------------------------------------------------------------------------
 
 fun takePhoto(
@@ -2288,7 +2466,6 @@ fun takePhoto(
         put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
     }
 
-    // For selfies: flip the saved photo so it matches the mirrored preview
     val metadata = ImageCapture.Metadata().apply { isReversedHorizontal = mirror }
 
     val output = ImageCapture.OutputFileOptions.Builder(
@@ -2319,7 +2496,6 @@ fun takePhoto(
     )
 }
 
-// Same as takePhoto, but waits until the photo is saved (used by burst mode)
 suspend fun takePhotoSuspend(
     context: Context,
     imageCapture: ImageCapture,
@@ -2328,6 +2504,176 @@ suspend fun takePhotoSuspend(
     takePhoto(context, imageCapture, mirror = mirror, toast = false) { uri ->
         if (cont.isActive) cont.resume(uri)
     }
+}
+
+@SuppressLint("MissingPermission")
+suspend fun captureRawAndOrJpeg(
+    context: Context,
+    cameraId: String,
+    mode: RawSaveMode,
+    manual: ManualSettings,
+    evIndex: Int,
+    toast: Boolean = true
+): Uri? = withContext(Dispatchers.IO) {
+    val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    val characteristics = manager.getCameraCharacteristics(cameraId)
+    val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+    val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
+    val rawSize = rawSizes?.maxByOrNull { it.width * it.height } ?: return@withContext null
+
+    val saveJpeg = mode == RawSaveMode.RAW_JPEG
+    val jpegSizes = if (saveJpeg) map.getOutputSizes(ImageFormat.JPEG) else null
+    val jpegSize = jpegSizes?.maxByOrNull { it.width * it.height }
+
+    val handler = Handler(Looper.getMainLooper())
+    val rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
+    val jpegReader = if (saveJpeg && jpegSize != null) {
+        ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+    } else null
+
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())
+    var primaryUri: Uri? = null
+
+    try {
+        suspendCancellableCoroutine<Unit> { cont ->
+            var completed = false
+            fun finishOnce() {
+                if (!completed && cont.isActive) {
+                    completed = true
+                    cont.resume(Unit)
+                }
+            }
+
+            var capturedResult: TotalCaptureResult? = null
+            var dngSaved = false
+            var jpegSaved = !saveJpeg || jpegReader == null
+
+            fun tryWriteDng() {
+                val res = capturedResult ?: return
+                if (dngSaved) return
+                val image = rawReader.acquireNextImage() ?: return
+                try {
+                    val dngValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, "RAW_$stamp.dng")
+                        put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
+                    }
+                    val uri = context.contentResolver.insert(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        dngValues
+                    )
+                    if (uri != null) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            val creator = DngCreator(characteristics, res)
+                            creator.writeImage(out, image)
+                            creator.close()
+                        }
+                        primaryUri = uri
+                    }
+                    dngSaved = true
+                } finally {
+                    image.close()
+                }
+                if (dngSaved && jpegSaved) finishOnce()
+            }
+
+            rawReader.setOnImageAvailableListener({ tryWriteDng() }, handler)
+
+            jpegReader?.setOnImageAvailableListener({ reader ->
+                if (jpegSaved) return@setOnImageAvailableListener
+                val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
+                try {
+                    val buf = img.planes[0].buffer
+                    val bytes = ByteArray(buf.remaining())
+                    buf.get(bytes)
+                    val jpgValues = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$stamp.jpg")
+                        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
+                    }
+                    val uri = context.contentResolver.insert(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        jpgValues
+                    )
+                    if (uri != null) {
+                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                        if (primaryUri == null) primaryUri = uri
+                    }
+                    jpegSaved = true
+                } finally {
+                    img.close()
+                }
+                if (dngSaved && jpegSaved) finishOnce()
+            }, handler)
+
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(device: CameraDevice) {
+                    val targets = buildList {
+                        add(rawReader.surface)
+                        jpegReader?.surface?.let { add(it) }
+                    }
+                    device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
+                        override fun onConfigured(session: CameraCaptureSession) {
+                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                            reqBuilder.addTarget(rawReader.surface)
+                            jpegReader?.surface?.let { reqBuilder.addTarget(it) }
+                            reqBuilder.set(CaptureRequest.CONTROL_AWB_MODE, manual.awbMode)
+                            reqBuilder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
+                            session.capture(
+                                reqBuilder.build(),
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        session: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult
+                                    ) {
+                                        capturedResult = result
+                                        tryWriteDng()
+                                    }
+
+                                    override fun onCaptureFailed(
+                                        session: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        failure: CaptureFailure
+                                    ) {
+                                        device.close()
+                                        finishOnce()
+                                    }
+                                },
+                                handler
+                            )
+                        }
+
+                        override fun onConfigureFailed(session: CameraCaptureSession) {
+                            device.close()
+                            finishOnce()
+                        }
+                    }, handler)
+                }
+
+                override fun onDisconnected(device: CameraDevice) {
+                    device.close()
+                    finishOnce()
+                }
+
+                override fun onError(device: CameraDevice, error: Int) {
+                    device.close()
+                    finishOnce()
+                }
+            }, handler)
+        }
+    } finally {
+        rawReader.close()
+        jpegReader?.close()
+    }
+
+    if (toast && primaryUri != null) {
+        withContext(Dispatchers.Main) {
+            val msg = if (saveJpeg) "Saved RAW + JPEG to Pictures/ProCamera" else "Saved RAW (.dng) to Pictures/ProCamera"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+    primaryUri
 }
 
 // ---------------------------------------------------------------------------
@@ -2356,7 +2702,6 @@ fun startRecording(
 
     var pending = videoCapture.output.prepareRecording(context, output)
 
-    // Only record sound if the microphone permission was granted
     if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
     ) {
@@ -2385,7 +2730,6 @@ fun startRecording(
 // Gallery helpers
 // ---------------------------------------------------------------------------
 
-// Finds the newest photo or video saved by this app
 fun queryLatestMedia(context: Context): LastMedia? {
     fun latest(collection: Uri, pathPrefix: String, isVideo: Boolean): Pair<LastMedia, Long>? {
         val projection = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DATE_ADDED)
@@ -2408,7 +2752,6 @@ fun queryLatestMedia(context: Context): LastMedia? {
     return listOfNotNull(photo, video).maxByOrNull { it.second }?.first
 }
 
-// Opens a photo/video in the phone's Gallery (or any app that can show it)
 fun openMedia(context: Context, media: LastMedia) {
     val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(media.uri, if (media.isVideo) "video/*" else "image/*")
@@ -2416,7 +2759,7 @@ fun openMedia(context: Context, media: LastMedia) {
     }
     try {
         context.startActivity(intent)
-    } catch (e: ActivityNotFoundException) {
+    } catch (_: ActivityNotFoundException) {
         Toast.makeText(context, "No app found to open this", Toast.LENGTH_SHORT).show()
     }
 }
