@@ -81,6 +81,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -237,19 +238,15 @@ enum class RawSaveMode(val label: String) {
     RAW_JPEG("RAW+JPEG")
 }
 
-// Which popup is open (only one at a time)
-enum class Panel { NONE, RATIO, FLASH, TIMER, GRID, RAW, PRO, ZOOM }
+enum class Panel { NONE, RATIO, FLASH, TIMER, GRID, RAW, PRO }
 
-// The icons we draw ourselves
 enum class Ico {
     RATIO_4_3, RATIO_16_9, BOLT, BOLT_OFF, TORCH, TIMER, TIMER_OFF,
     GRID, RAW, PRO, FLIP, PAUSE, PLAY, INFO
 }
 
-// How much the icons are turned to stay upright when the phone is rotated
 val LocalDeviceRotation = compositionLocalOf { 0f }
 
-// The most recent photo/video, shown as the thumbnail
 data class LastMedia(val uri: Uri, val isVideo: Boolean)
 
 data class LensInfo(
@@ -273,7 +270,23 @@ data class ManualSettings(
     val manualFocus: Boolean = false,
     val focusDiopters: Float = 0f,
     val focusPeaking: Boolean = false,
+    val zebraStripes: Boolean = false,
+    val aeAfLocked: Boolean = false,
     val awbMode: Int = CameraMetadata.CONTROL_AWB_MODE_AUTO
+)
+
+data class CameraPreset(
+    val slot: Int,
+    val title: String,
+    val ratio: CameraRatio,
+    val flash: FlashOption,
+    val timerSecs: Int,
+    val grid: GridOption,
+    val showHistogram: Boolean,
+    val rawMode: RawSaveMode,
+    val zoom: Float,
+    val evIndex: Float,
+    val manual: ManualSettings
 )
 
 data class PeakingMap(
@@ -331,6 +344,57 @@ fun formatFocus(diopters: Float): String {
 inline fun <reified T : Enum<T>> SharedPreferences.getEnum(key: String, default: T): T {
     val name = getString(key, null) ?: return default
     return enumValues<T>().firstOrNull { it.name == name } ?: default
+}
+
+fun savePreset(prefs: SharedPreferences, preset: CameraPreset) {
+    val p = "preset_${preset.slot}_"
+    prefs.edit()
+        .putString("${p}title", preset.title)
+        .putString("${p}ratio", preset.ratio.name)
+        .putString("${p}flash", preset.flash.name)
+        .putInt("${p}timer", preset.timerSecs)
+        .putString("${p}grid", preset.grid.name)
+        .putBoolean("${p}hist", preset.showHistogram)
+        .putString("${p}raw", preset.rawMode.name)
+        .putFloat("${p}zoom", preset.zoom)
+        .putFloat("${p}ev", preset.evIndex)
+        .putBoolean("${p}m_exp", preset.manual.manualExposure)
+        .putFloat("${p}m_iso", preset.manual.isoT)
+        .putFloat("${p}m_shutter", preset.manual.shutterT)
+        .putBoolean("${p}m_focus", preset.manual.manualFocus)
+        .putFloat("${p}m_focusD", preset.manual.focusDiopters)
+        .putBoolean("${p}m_peaking", preset.manual.focusPeaking)
+        .putBoolean("${p}m_zebra", preset.manual.zebraStripes)
+        .putBoolean("${p}m_lock", preset.manual.aeAfLocked)
+        .putInt("${p}m_awb", preset.manual.awbMode)
+        .apply()
+}
+
+fun loadPreset(prefs: SharedPreferences, slot: Int, defaultTitle: String): CameraPreset {
+    val p = "preset_${slot}_"
+    return CameraPreset(
+        slot = slot,
+        title = prefs.getString("${p}title", defaultTitle) ?: defaultTitle,
+        ratio = prefs.getEnum("${p}ratio", CameraRatio.R4_3),
+        flash = prefs.getEnum("${p}flash", FlashOption.OFF),
+        timerSecs = prefs.getInt("${p}timer", 0),
+        grid = prefs.getEnum("${p}grid", GridOption.OFF),
+        showHistogram = prefs.getBoolean("${p}hist", true),
+        rawMode = prefs.getEnum("${p}raw", RawSaveMode.OFF),
+        zoom = prefs.getFloat("${p}zoom", 1f),
+        evIndex = prefs.getFloat("${p}ev", 0f),
+        manual = ManualSettings(
+            manualExposure = prefs.getBoolean("${p}m_exp", false),
+            isoT = prefs.getFloat("${p}m_iso", 0.25f),
+            shutterT = prefs.getFloat("${p}m_shutter", 0.5f),
+            manualFocus = prefs.getBoolean("${p}m_focus", false),
+            focusDiopters = prefs.getFloat("${p}m_focusD", 0f),
+            focusPeaking = prefs.getBoolean("${p}m_peaking", false),
+            zebraStripes = prefs.getBoolean("${p}m_zebra", false),
+            aeAfLocked = prefs.getBoolean("${p}m_lock", false),
+            awbMode = prefs.getInt("${p}m_awb", CameraMetadata.CONTROL_AWB_MODE_AUTO)
+        )
+    )
 }
 
 fun normalizeFlash(f: FlashOption, front: Boolean, video: Boolean): FlashOption = when {
@@ -401,6 +465,8 @@ fun applyManualSettings(camera: Camera, s: ManualSettings) {
         )
         b.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, caps.isoAt(s.isoT))
         b.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, caps.shutterAt(s.shutterT))
+    } else {
+        b.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, s.aeAfLocked)
     }
 
     if (s.manualFocus && caps.manualFocus) {
@@ -408,9 +474,14 @@ fun applyManualSettings(camera: Camera, s: ManualSettings) {
             CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF
         )
         b.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, s.focusDiopters)
+    } else if (s.aeAfLocked) {
+        b.setCaptureRequestOption(
+            CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF
+        )
     }
 
     b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, s.awbMode)
+    b.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_LOCK, s.aeAfLocked)
 
     Camera2CameraControl.from(camera.cameraControl).setCaptureRequestOptions(b.build())
 }
@@ -440,7 +511,7 @@ fun setScreenBrightness(context: Context, value: Float) {
 }
 
 // ---------------------------------------------------------------------------
-// Histogram & Focus Peaking computation
+// Histogram, Focus Peaking & Zebra Stripes computation
 // ---------------------------------------------------------------------------
 
 fun computeHistogramBins(bitmap: Bitmap): IntArray {
@@ -507,6 +578,40 @@ fun computeFocusPeakingMap(bitmap: Bitmap, edgeThreshold: Int = 26): PeakingMap 
             val dx = abs(cur - luma[idx + 1])
             val dy = abs(cur - luma[nextRowOffset + x])
             if (max(dx, dy) >= edgeThreshold) {
+                flags[idx] = true
+            }
+        }
+    }
+
+    return PeakingMap(cols = w, rows = h, active = flags)
+}
+
+fun computeZebraMap(bitmap: Bitmap, lumaThreshold: Int = 242): PeakingMap {
+    val srcW = bitmap.width
+    val srcH = bitmap.height
+    if (srcW <= 1 || srcH <= 1) return PeakingMap()
+
+    val targetW = 160
+    val scale = targetW.toFloat() / srcW.toFloat()
+    val w = targetW
+    val h = max(2, (srcH * scale).roundToInt())
+
+    val scaled = Bitmap.createScaledBitmap(bitmap, w, h, true)
+    val pixels = IntArray(w * h)
+    scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+    if (scaled !== bitmap) scaled.recycle()
+
+    val flags = BooleanArray(w * h)
+    for (y in 0 until h) {
+        val rowOffset = y * w
+        for (x in 0 until w) {
+            val idx = rowOffset + x
+            val c = pixels[idx]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val luma = ((0.2126f * r) + (0.7152f * g) + (0.0722f * b)).roundToInt()
+            if (luma >= lumaThreshold && ((x + y) / 3) % 2 == 0) {
                 flags[idx] = true
             }
         }
@@ -738,7 +843,19 @@ fun CameraScreen() {
                     manualFocus = prefs.getBoolean("m_focus", false),
                     focusDiopters = prefs.getFloat("m_focusD", 0f),
                     focusPeaking = prefs.getBoolean("m_peaking", false),
+                    zebraStripes = prefs.getBoolean("m_zebra", false),
+                    aeAfLocked = prefs.getBoolean("m_lock", false),
                     awbMode = prefs.getInt("m_awb", CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                )
+            )
+        }
+
+        var presets by remember {
+            mutableStateOf(
+                listOf(
+                    loadPreset(prefs, 1, "Preset 1"),
+                    loadPreset(prefs, 2, "Preset 2"),
+                    loadPreset(prefs, 3, "Preset 3")
                 )
             )
         }
@@ -753,6 +870,7 @@ fun CameraScreen() {
         var flashAnimNonce by remember { mutableIntStateOf(0) }
         var histogramBins by remember { mutableStateOf(IntArray(256)) }
         var focusPeakingMap by remember { mutableStateOf(PeakingMap()) }
+        var zebraMap by remember { mutableStateOf(PeakingMap()) }
 
         // ----- Phone rotation -----
         var deviceRotation by remember { mutableIntStateOf(Surface.ROTATION_0) }
@@ -848,11 +966,12 @@ fun CameraScreen() {
                 .putBoolean("m_focus", manual.manualFocus)
                 .putFloat("m_focusD", manual.focusDiopters)
                 .putBoolean("m_peaking", manual.focusPeaking)
+                .putBoolean("m_zebra", manual.zebraStripes)
+                .putBoolean("m_lock", manual.aeAfLocked)
                 .putInt("m_awb", manual.awbMode)
                 .apply()
         }
 
-        // Live luminance histogram sampling from preview bitmap
         LaunchedEffect(showHistogram, isRecording) {
             while (showHistogram) {
                 val bmp = previewRef?.bitmap
@@ -866,7 +985,6 @@ fun CameraScreen() {
             }
         }
 
-        // Live focus peaking sampling from preview bitmap
         LaunchedEffect(manual.focusPeaking, isRecording) {
             while (manual.focusPeaking) {
                 val bmp = previewRef?.bitmap
@@ -879,6 +997,21 @@ fun CameraScreen() {
             }
             if (!manual.focusPeaking) {
                 focusPeakingMap = PeakingMap()
+            }
+        }
+
+        LaunchedEffect(manual.zebraStripes, isRecording) {
+            while (manual.zebraStripes) {
+                val bmp = previewRef?.bitmap
+                if (bmp != null) {
+                    zebraMap = withContext(Dispatchers.Default) {
+                        computeZebraMap(bmp)
+                    }
+                }
+                delay(160)
+            }
+            if (!manual.zebraStripes) {
+                zebraMap = PeakingMap()
             }
         }
 
@@ -1014,6 +1147,47 @@ fun CameraScreen() {
                     applyZoom(start * (target / start).pow(value))
                 }
             }
+        }
+
+        fun applyPresetToCamera(preset: CameraPreset) {
+            if (preset.ratio != ratio) {
+                beginTransition(false)
+                ratio = preset.ratio
+            }
+            flash = normalizeFlash(preset.flash, useFront, isVideo)
+            timerSecs = preset.timerSecs
+            grid = preset.grid
+            showHistogram = preset.showHistogram
+            rawMode = preset.rawMode
+            evIndex = preset.evIndex
+            manual = preset.manual
+            applyZoom(preset.zoom)
+            camera?.let { cam ->
+                applyEv(cam, preset.evIndex.roundToInt())
+                applyManualSettings(cam, preset.manual)
+                if (!useFront) applyFlash(cam, imageCapture, flash)
+            }
+            Toast.makeText(context, "Applied ${preset.title}", Toast.LENGTH_SHORT).show()
+        }
+
+        fun saveCurrentToPreset(slot: Int) {
+            val updated = CameraPreset(
+                slot = slot,
+                title = "Preset $slot",
+                ratio = ratio,
+                flash = flash,
+                timerSecs = timerSecs,
+                grid = grid,
+                showHistogram = showHistogram,
+                rawMode = rawMode,
+                zoom = zoom,
+                evIndex = evIndex,
+                manual = manual
+            )
+            savePreset(prefs, updated)
+            presets = presets.map { if (it.slot == slot) updated else it }
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            Toast.makeText(context, "Saved ${updated.title}", Toast.LENGTH_SHORT).show()
         }
 
         fun capturePhotoWithRawMode(
@@ -1219,6 +1393,14 @@ fun CameraScreen() {
                         )
                     }
 
+                    // Zebra stripes highlight warning overlay
+                    if (manual.zebraStripes) {
+                        ZebraStripesOverlay(
+                            zebraMap = zebraMap,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+
                     // Live histogram overlay
                     if (showHistogram) {
                         HistogramOverlay(
@@ -1240,16 +1422,24 @@ fun CameraScreen() {
                     Box(
                         Modifier
                             .fillMaxSize()
-                            .pointerInput(Unit) {
+                            .pointerInput(manual.aeAfLocked) {
                                 detectTapGestures { offset ->
                                     val cam = camera ?: return@detectTapGestures
                                     val pv = previewRef ?: return@detectTapGestures
                                     val point = pv.meteringPointFactory
                                         .createPoint(offset.x, offset.y)
-                                    val action = FocusMeteringAction.Builder(
+                                    val builder = FocusMeteringAction.Builder(
                                         point,
-                                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                                    ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+                                        FocusMeteringAction.FLAG_AF or
+                                                FocusMeteringAction.FLAG_AE or
+                                                FocusMeteringAction.FLAG_AWB
+                                    )
+                                    if (manual.aeAfLocked) {
+                                        builder.disableAutoCancel()
+                                    } else {
+                                        builder.setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                    }
+                                    val action = builder.build()
                                     if (cam.cameraInfo.isFocusMeteringSupported(action)) {
                                         cam.cameraControl.startFocusAndMetering(action)
                                     }
@@ -1334,6 +1524,29 @@ fun CameraScreen() {
                     }
                 }
 
+                // Modern zoom bar above Photo / Video with 30% opacity active circle
+                if (gMax > gMin * 1.05f) {
+                    ModernZoomBar(
+                        zoom = zoom,
+                        gMin = gMin,
+                        gMax = gMax,
+                        stops = stops,
+                        onSelectZoom = { target ->
+                            zoomAnimJob?.cancel()
+                            animateZoomTo(target)
+                        },
+                        onScrubZoom = { scrubbed ->
+                            zoomAnimJob?.cancel()
+                            applyZoom(scrubbed)
+                        },
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 148.dp)
+                            .fillMaxWidth()
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1362,19 +1575,6 @@ fun CameraScreen() {
                             flash = normalizeFlash(flash, useFront, true)
                             isVideo = true
                         }
-                    }
-                }
-
-                if (gMax > gMin * 1.05f) {
-                    SmallButton(
-                        label = formatZoom(zoom),
-                        active = openPanel == Panel.ZOOM,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(bottom = 152.dp)
-                    ) {
-                        togglePanel(Panel.ZOOM)
                     }
                 }
 
@@ -1457,30 +1657,6 @@ fun CameraScreen() {
                     )
                 }
 
-                AnimatedVisibility(
-                    visible = openPanel == Panel.ZOOM,
-                    enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-                    exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut(),
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
-                        .padding(bottom = 196.dp)
-                        .fillMaxWidth()
-                ) {
-                    ZoomPanel(
-                        zoom = zoom,
-                        gMin = gMin,
-                        gMax = gMax,
-                        stops = stops,
-                        onSlide = {
-                            zoomAnimJob?.cancel()
-                            applyZoom(it)
-                        },
-                        onJump = { animateZoomTo(it) },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
                 if (showInfo) {
                     Text(
                         text = remember(lenses) {
@@ -1555,7 +1731,9 @@ fun CameraScreen() {
                         icon = Ico.PRO,
                         badge = "Pro",
                         open = openPanel == Panel.PRO,
-                        highlight = manual.manualExposure || manual.manualFocus || manual.focusPeaking ||
+                        highlight = manual.manualExposure || manual.manualFocus ||
+                                manual.focusPeaking || manual.zebraStripes ||
+                                manual.aeAfLocked ||
                                 manual.awbMode != CameraMetadata.CONTROL_AWB_MODE_AUTO ||
                                 evIndex.roundToInt() != 0
                     ) { togglePanel(Panel.PRO) }
@@ -1695,6 +1873,9 @@ fun CameraScreen() {
                                 manual = new
                                 applyManualSettings(cam, new)
                             },
+                            presets = presets,
+                            onApplyPreset = { applyPresetToCamera(it) },
+                            onSavePreset = { saveCurrentToPreset(it) },
                             onReset = {
                                 evIndex = 0f
                                 manual = ManualSettings()
@@ -1707,6 +1888,22 @@ fun CameraScreen() {
                 }
 
                 // ----- STATUS TEXT -----
+
+                if (manual.aeAfLocked && !isRecording) {
+                    Text(
+                        text = "AE / AF LOCKED",
+                        color = Color(0xFFFFD54F),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .statusBarsPadding()
+                            .padding(top = 68.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color.Black.copy(alpha = 0.65f))
+                            .padding(horizontal = 10.dp, vertical = 3.dp)
+                    )
+                }
 
                 if (isRecording) {
                     Text(
@@ -1951,6 +2148,40 @@ fun FocusPeakingOverlay(
 }
 
 @Composable
+fun ZebraStripesOverlay(
+    zebraMap: PeakingMap,
+    modifier: Modifier = Modifier,
+    stripeColor: Color = Color(0xFFFF5252)
+) {
+    Canvas(modifier = modifier) {
+        val cols = zebraMap.cols
+        val rows = zebraMap.rows
+        val flags = zebraMap.active
+        if (cols <= 0 || rows <= 0 || flags.size != cols * rows) return@Canvas
+
+        val cellW = size.width / cols.toFloat()
+        val cellH = size.height / rows.toFloat()
+
+        for (y in 0 until rows) {
+            val rowOffset = y * cols
+            val top = y * cellH
+            for (x in 0 until cols) {
+                if (flags[rowOffset + x]) {
+                    val left = x * cellW
+                    drawLine(
+                        color = stripeColor.copy(alpha = 0.8f),
+                        start = Offset(left, top + cellH),
+                        end = Offset(left + cellW, top),
+                        strokeWidth = max(1.5.dp.toPx(), min(cellW, cellH) * 0.75f),
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun ShutterFlashAnimation(nonce: Int, modifier: Modifier = Modifier) {
     val flashAlpha = remember { Animatable(0f) }
 
@@ -2117,45 +2348,57 @@ fun SmallButton(
 }
 
 @Composable
-fun ZoomPanel(
+fun ModernZoomBar(
     zoom: Float,
     gMin: Float,
     gMax: Float,
     stops: List<ZoomStop>,
-    onSlide: (Float) -> Unit,
-    onJump: (Float) -> Unit,
+    onSelectZoom: (Float) -> Unit,
+    onScrubZoom: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val activeStop = stops.minByOrNull { abs(ln(zoom / it.z)) }
+
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(Color.Black.copy(alpha = 0.65f))
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(Color.Black.copy(alpha = 0.45f))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .pointerInput(gMin, gMax) {
+                    detectTapGestures { }
+                },
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            stops.forEach { s ->
-                SmallButton(
-                    label = s.label,
-                    active = abs(ln(zoom / s.z)) < 0.06f
+            stops.forEach { stop ->
+                val isSelected = activeStop == stop && abs(ln(zoom / stop.z)) < 0.16f
+                Box(
+                    modifier = Modifier
+                        .size(38.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSelected) Color.White.copy(alpha = 0.30f)
+                            else Color.Transparent
+                        )
+                        .clickable { onSelectZoom(stop.z) },
+                    contentAlignment = Alignment.Center
                 ) {
-                    onJump(s.z)
+                    Text(
+                        text = stop.label,
+                        color = if (isSelected) Color.White else Color.White.copy(alpha = 0.82f),
+                        fontSize = 11.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1
+                    )
                 }
             }
         }
-
-        Slider(
-            value = zoomToT(zoom, gMin, gMax),
-            onValueChange = { t -> onSlide(zoomFromT(t, gMin, gMax)) }
-        )
-
-        Text(
-            text = "Zoom ${formatZoom(zoom)}   (range ${formatZoom(gMin)} - ${formatZoom(gMax)})",
-            color = Color.White,
-            fontSize = 12.sp
-        )
     }
 }
 
@@ -2407,6 +2650,7 @@ fun SwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Uni
     }
 }
 
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun ProControls(
     camera: Camera,
@@ -2414,6 +2658,9 @@ fun ProControls(
     onEvIndexChange: (Float) -> Unit,
     manual: ManualSettings,
     onManualChange: (ManualSettings) -> Unit,
+    presets: List<CameraPreset>,
+    onApplyPreset: (CameraPreset) -> Unit,
+    onSavePreset: (Int) -> Unit,
     onReset: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -2425,9 +2672,14 @@ fun ProControls(
 
     Column(
         modifier = modifier
-            .heightIn(max = 320.dp)
-            .verticalScroll(rememberScrollState())
+            .heightIn(max = 360.dp)
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        SwitchRow("AE / AF Lock", manual.aeAfLocked) {
+            onManualChange(manual.copy(aeAfLocked = it))
+        }
+
         if (caps.manualSensor) {
             SwitchRow("Manual exposure (ISO + shutter)", manual.manualExposure) {
                 onManualChange(manual.copy(manualExposure = it))
@@ -2476,6 +2728,10 @@ fun ProControls(
             onManualChange(manual.copy(focusPeaking = it))
         }
 
+        SwitchRow("Zebra stripes (highlights)", manual.zebraStripes) {
+            onManualChange(manual.copy(zebraStripes = it))
+        }
+
         ProLabel("White balance")
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -2498,9 +2754,32 @@ fun ProControls(
             }
         }
 
+        ProLabel("Custom presets (tap = load, hold = save)")
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            presets.forEach { preset ->
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.DarkGray)
+                        .combinedClickable(
+                            onClick = { onApplyPreset(preset) },
+                            onLongClick = { onSavePreset(preset.slot) }
+                        )
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(preset.title, color = Color.White, fontSize = 12.sp)
+                }
+            }
+        }
+
         SmallButton(
             label = "Reset to auto",
-            modifier = Modifier.padding(top = 8.dp)
+            modifier = Modifier.padding(top = 6.dp)
         ) { onReset() }
     }
 }
