@@ -2254,11 +2254,9 @@ fun ToolButton(
 ) {
     Column(
         modifier = Modifier
-            .alpha(if (enabled) 1f else 0.35f)
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 6.dp)
-            .widthIn(min = 36.dp),
+            .padding(horizontal = 16.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         ToolIcon(icon, tint = if (highlight) Color(0xFFFFD54F) else Color.White)
