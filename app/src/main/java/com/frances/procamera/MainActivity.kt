@@ -2256,9 +2256,6 @@ fun ToolButton(
         modifier = Modifier
             .alpha(if (enabled) 1f else 0.35f)
             .clip(RoundedCornerShape(14.dp))
-            .background(
-                if (open) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.5f)
-            )
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 6.dp, vertical = 6.dp)
             .widthIn(min = 36.dp),
