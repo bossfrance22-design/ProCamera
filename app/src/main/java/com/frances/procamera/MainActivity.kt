@@ -11,21 +11,25 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
+import android.media.Image
 import android.media.ImageReader
 import android.media.MediaActionSound
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
@@ -171,13 +175,16 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -868,6 +875,9 @@ fun CameraScreen() {
         var previewRef by remember { mutableStateOf<PreviewView?>(null) }
         var screenFlashing by remember { mutableStateOf(false) }
         var flashAnimNonce by remember { mutableIntStateOf(0) }
+        // RAW capture pauses CameraX for a moment; bumping cameraEpoch restarts the preview
+        var rawBusy by remember { mutableStateOf(false) }
+        var cameraEpoch by remember { mutableIntStateOf(0) }
         var histogramBins by remember { mutableStateOf(IntArray(256)) }
         var focusPeakingMap by remember { mutableStateOf(PeakingMap()) }
         var zebraMap by remember { mutableStateOf(PeakingMap()) }
@@ -1197,19 +1207,53 @@ fun CameraScreen() {
             toast: Boolean = true,
             onDone: (Uri?) -> Unit
         ) {
-            playShutterFeedback()
             val targetCamId = activeCamId
             if (mode == RawSaveMode.RAW || mode == RawSaveMode.RAW_JPEG) {
                 if (targetCamId != null && isCameraRawSupported(context, targetCamId)) {
+                    if (rawBusy) return
+                    rawBusy = true
                     scope.launch {
-                        val savedUri = captureRawAndOrJpeg(
-                            context = context,
-                            cameraId = targetCamId,
-                            mode = mode,
-                            manual = manual,
-                            evIndex = evIndex.roundToInt(),
-                            toast = toast
-                        )
+                        // Keep showing the last frame while the camera is handed over
+                        previewRef?.bitmap?.let { bmp ->
+                            transitionJob?.cancel()
+                            failsafeJob?.cancel()
+                            freeze = bmp.asImageBitmap()
+                            flipping = false
+                            freezeAlpha.snapTo(1f)
+                            freezeBlur.snapTo(0f)
+                            flipAngle.snapTo(0f)
+                        }
+                        // Safety net in case the preview never comes back
+                        failsafeJob = scope.launch {
+                            delay(25_000)
+                            freezeAlpha.animateTo(0f, tween(200))
+                            freeze = null
+                            flipping = false
+                            rawBusy = false
+                        }
+
+                        var savedUri: Uri? = null
+                        try {
+                            // Release the camera from CameraX so RAW capture can use it
+                            ProcessCameraProvider.getInstance(context).get().unbindAll()
+                            delay(250)
+                            savedUri = captureRawAndOrJpeg(
+                                context = context,
+                                cameraId = targetCamId,
+                                mode = mode,
+                                manual = manual,
+                                evIndex = evIndex.roundToInt(),
+                                deviceRotation = deviceRotation,
+                                toast = toast,
+                                onShutter = {
+                                    withContext(Dispatchers.Main) { playShutterFeedback() }
+                                }
+                            )
+                        } finally {
+                            // Restart the live preview (this also clears the frozen frame)
+                            cameraEpoch++
+                            rawBusy = false
+                        }
                         onDone(savedUri)
                     }
                     return
@@ -1221,6 +1265,7 @@ fun CameraScreen() {
                     ).show()
                 }
             }
+            playShutterFeedback()
             takePhoto(context, cap, mirror = mirror, toast = toast, onDone = onDone)
         }
 
@@ -1261,6 +1306,8 @@ fun CameraScreen() {
 
         fun onShutterTap() {
             when {
+                // A RAW photo is still being taken: ignore extra taps
+                rawBusy -> Unit
                 countdown > 0 -> {
                     timerJob?.cancel()
                     countdown = 0
@@ -1282,7 +1329,7 @@ fun CameraScreen() {
 
         fun startBurst() {
             val cap = imageCapture ?: return
-            if (isVideo || countdown > 0 || bursting) return
+            if (isVideo || countdown > 0 || bursting || rawBusy) return
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             bursting = true
             burstCount = 0
@@ -1340,6 +1387,7 @@ fun CameraScreen() {
                         isVideo = isVideo,
                         videoQuality = videoQ,
                         lensId = lensId,
+                        epoch = cameraEpoch,
                         modifier = Modifier.fillMaxSize(),
                         onCameraReady = { cam, photo, video, pv ->
                             camera = cam
@@ -2529,6 +2577,7 @@ fun CameraPreview(
     isVideo: Boolean,
     videoQuality: VideoQ,
     lensId: String?,
+    epoch: Int,
     modifier: Modifier = Modifier,
     onCameraReady: (Camera, ImageCapture?, VideoCapture<Recorder>?, PreviewView) -> Unit,
     onStreaming: (PreviewView) -> Unit
@@ -2536,7 +2585,8 @@ fun CameraPreview(
     val context = LocalContext.current
     val lifecycleOwner = context as ComponentActivity
 
-    key(ratio, useFront, isVideo, videoQuality, lensId) {
+    // epoch changes whenever the camera must be restarted (e.g. after a RAW capture)
+    key(ratio, useFront, isVideo, videoQuality, lensId, epoch) {
         AndroidView(
             modifier = modifier,
             factory = { ctx ->
@@ -2905,6 +2955,224 @@ suspend fun takePhotoSuspend(
     }
 }
 
+// ---------------------------------------------------------------------------
+// RAW capture
+// CameraX is paused while this runs: it opens the camera on its own, lets auto
+// exposure / focus settle, takes the shot, saves the .dng (and .jpg), then closes
+// the camera again so the live preview can restart.
+// ---------------------------------------------------------------------------
+
+// Same job as readManualCaps(camera), but straight from the camera characteristics
+fun manualCapsOf(c: CameraCharacteristics): ManualCaps {
+    val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList()
+        ?: emptyList()
+    val iso = c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    val exp = c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+    val minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+
+    val hasManualSensor =
+        CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps &&
+            iso != null && exp != null
+
+    val expLo = max(exp?.lower ?: 1_000_000L, 125_000L)
+    val expHi = max(expLo, min(exp?.upper ?: 1_000_000L, 1_000_000_000L))
+
+    return ManualCaps(
+        manualSensor = hasManualSensor,
+        isoLo = iso?.lower ?: 100,
+        isoHi = max(iso?.upper ?: 100, iso?.lower ?: 100),
+        expLo = expLo,
+        expHi = expHi,
+        minFocus = minFocus
+    )
+}
+
+// How much the saved picture must be rotated so it shows upright
+// (sensor orientation + how the phone is held)
+fun captureOrientationDegrees(chars: CameraCharacteristics, deviceRotation: Int): Int {
+    val sensor = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+    val front = chars.get(CameraCharacteristics.LENS_FACING) ==
+        CameraCharacteristics.LENS_FACING_FRONT
+    // Surface.ROTATION_* is counter-clockwise, the formula wants clockwise degrees
+    val deviceDeg = when (deviceRotation) {
+        Surface.ROTATION_90 -> 270
+        Surface.ROTATION_180 -> 180
+        Surface.ROTATION_270 -> 90
+        else -> 0
+    }
+    return if (front) (sensor - deviceDeg + 360) % 360 else (sensor + deviceDeg) % 360
+}
+
+// EXIF orientation values: 1 = normal, 6 = rotate 90, 3 = rotate 180, 8 = rotate 270
+fun exifOrientationOf(degrees: Int): Int = when (degrees) {
+    90 -> 6
+    180 -> 3
+    270 -> 8
+    else -> 1
+}
+
+// Puts your Pro settings (ISO, shutter, focus, white balance, EV) into a request
+fun fillRawRequest(
+    b: CaptureRequest.Builder,
+    chars: CameraCharacteristics,
+    manual: ManualSettings,
+    evIndex: Int
+) {
+    val caps = manualCapsOf(chars)
+
+    b.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+    b.set(CaptureRequest.CONTROL_AWB_MODE, manual.awbMode)
+
+    if (manual.manualExposure && caps.manualSensor) {
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, caps.isoAt(manual.isoT))
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, caps.shutterAt(manual.shutterT))
+    } else {
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+        val range = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val ev = if (range != null) evIndex.coerceIn(range.lower, range.upper) else 0
+        b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
+    }
+
+    if (manual.manualFocus && caps.manualFocus) {
+        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, manual.focusDiopters)
+    } else {
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+        if (afModes != null &&
+            afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        ) {
+            b.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+        }
+    }
+}
+
+// Opens a camera. CameraX may still be shutting it down, so try a few times.
+@SuppressLint("MissingPermission")
+suspend fun openCameraWithRetry(
+    manager: CameraManager,
+    cameraId: String,
+    handler: Handler
+): CameraDevice? {
+    repeat(5) { attempt ->
+        val device = suspendCancellableCoroutine<CameraDevice?> { cont ->
+            try {
+                manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(device: CameraDevice) {
+                        if (cont.isActive) cont.resume(device) else device.close()
+                    }
+
+                    override fun onDisconnected(device: CameraDevice) {
+                        device.close()
+                        if (cont.isActive) cont.resume(null)
+                    }
+
+                    override fun onError(device: CameraDevice, error: Int) {
+                        device.close()
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }, handler)
+            } catch (e: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+        if (device != null) return device
+        delay(300L * (attempt + 1))
+    }
+    return null
+}
+
+@Suppress("DEPRECATION")
+suspend fun createSessionSuspend(
+    device: CameraDevice,
+    surfaces: List<Surface>,
+    handler: Handler
+): CameraCaptureSession? = suspendCancellableCoroutine { cont ->
+    try {
+        device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(session: CameraCaptureSession) {
+                if (cont.isActive) cont.resume(session) else session.close()
+            }
+
+            override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }, handler)
+    } catch (e: Exception) {
+        if (cont.isActive) cont.resume(null)
+    }
+}
+
+// Writes the RAW image as a .dng into Pictures/ProCamera
+fun saveDng(
+    context: Context,
+    chars: CameraCharacteristics,
+    result: TotalCaptureResult,
+    image: Image,
+    exifOrientation: Int,
+    stamp: String
+): Uri? {
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, "RAW_$stamp.dng")
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        ?: return null
+    return try {
+        resolver.openOutputStream(uri)?.use { out ->
+            val creator = DngCreator(chars, result)
+            try {
+                creator.setOrientation(exifOrientation)
+                creator.writeImage(out, image)
+            } finally {
+                creator.close()
+            }
+        } ?: error("no output stream")
+        resolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null
+        )
+        uri
+    } catch (e: Exception) {
+        resolver.delete(uri, null, null)
+        null
+    }
+}
+
+// Writes the JPEG that comes with RAW+JPEG
+fun saveJpegBytes(context: Context, bytes: ByteArray, stamp: String): Uri? {
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$stamp.jpg")
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        ?: return null
+    return try {
+        resolver.openOutputStream(uri)?.use { it.write(bytes) } ?: error("no output stream")
+        resolver.update(
+            uri,
+            ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+            null,
+            null
+        )
+        uri
+    } catch (e: Exception) {
+        resolver.delete(uri, null, null)
+        null
+    }
+}
+
 @SuppressLint("MissingPermission")
 suspend fun captureRawAndOrJpeg(
     context: Context,
@@ -2912,167 +3180,216 @@ suspend fun captureRawAndOrJpeg(
     mode: RawSaveMode,
     manual: ManualSettings,
     evIndex: Int,
-    toast: Boolean = true
+    deviceRotation: Int,
+    toast: Boolean = true,
+    onShutter: suspend () -> Unit = {}
 ): Uri? = withContext(Dispatchers.IO) {
     val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
-    val characteristics = manager.getCameraCharacteristics(cameraId)
-    val map = characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-    val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)
-    val rawSize = rawSizes?.maxByOrNull { it.width * it.height } ?: return@withContext null
+    val chars = manager.getCameraCharacteristics(cameraId)
+    val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        ?: return@withContext null
+
+    val rawSize = map.getOutputSizes(ImageFormat.RAW_SENSOR)
+        ?.maxByOrNull { it.width * it.height }
+        ?: return@withContext null
 
     val saveJpeg = mode == RawSaveMode.RAW_JPEG
-    val jpegSizes = if (saveJpeg) map.getOutputSizes(ImageFormat.JPEG) else null
-    val jpegSize = jpegSizes?.maxByOrNull { it.width * it.height }
-
-    val handler = Handler(Looper.getMainLooper())
-    val rawReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
-    val jpegReader = if (saveJpeg && jpegSize != null) {
-        ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+    val jpegSize = if (saveJpeg) {
+        map.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height }
     } else null
 
-    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(System.currentTimeMillis())
-    var primaryUri: Uri? = null
+    // A small throw-away preview stream, only used to let exposure / focus settle
+    val dummySizes = map.getOutputSizes(SurfaceTexture::class.java)
+        ?: return@withContext null
+    val dummySize = dummySizes
+        .filter { it.width <= 800 && it.height <= 600 }
+        .maxByOrNull { it.width * it.height }
+        ?: dummySizes.minByOrNull { it.width * it.height }
+        ?: return@withContext null
+
+    val orientation = captureOrientationDegrees(chars, deviceRotation)
+    val capsNow = manualCapsOf(chars)
+    val manualAe = manual.manualExposure && capsNow.manualSensor
+    val manualAf = manual.manualFocus && capsNow.manualFocus
+
+    val thread = HandlerThread("procamera-raw").also { it.start() }
+    val handler = Handler(thread.looper)
+
+    val rawReader =
+        ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 2)
+    val jpegReader = jpegSize?.let {
+        ImageReader.newInstance(it.width, it.height, ImageFormat.JPEG, 2)
+    }
+    val texture = SurfaceTexture(0).apply {
+        setDefaultBufferSize(dummySize.width, dummySize.height)
+    }
+    val dummySurface = Surface(texture)
+
+    val resultDef = CompletableDeferred<TotalCaptureResult?>()
+    val rawImageDef = CompletableDeferred<Image?>()
+    val jpegBytesDef = CompletableDeferred<ByteArray?>()
+
+    rawReader.setOnImageAvailableListener({ reader ->
+        val img = reader.acquireNextImage()
+        if (img != null && !rawImageDef.complete(img)) img.close()
+    }, handler)
+
+    jpegReader?.setOnImageAvailableListener({ reader ->
+        val img = reader.acquireNextImage()
+        if (img != null) {
+            try {
+                val buf = img.planes[0].buffer
+                val bytes = ByteArray(buf.remaining())
+                buf.get(bytes)
+                jpegBytesDef.complete(bytes)
+            } finally {
+                img.close()
+            }
+        }
+    }, handler)
+
+    var device: CameraDevice? = null
+    var session: CameraCaptureSession? = null
+    var dngUri: Uri? = null
+    var jpegUri: Uri? = null
 
     try {
-        suspendCancellableCoroutine<Unit> { cont ->
-            var completed = false
-            fun finishOnce() {
-                if (!completed && cont.isActive) {
-                    completed = true
-                    cont.resume(Unit)
-                }
+        withTimeoutOrNull(15_000L) {
+            val dev = openCameraWithRetry(manager, cameraId, handler) ?: return@withTimeoutOrNull
+            device = dev
+
+            val outputs = buildList {
+                add(rawReader.surface)
+                jpegReader?.let { add(it.surface) }
+            }
+            var warmUp = true
+            var created = createSessionSuspend(dev, listOf(dummySurface) + outputs, handler)
+            if (created == null) {
+                // Some phones refuse an extra preview stream next to RAW: skip the warm-up then
+                warmUp = false
+                created = createSessionSuspend(dev, outputs, handler)
+            }
+            val sess = created ?: return@withTimeoutOrNull
+            session = sess
+
+            if (warmUp) {
+                // 1) Let auto exposure / focus settle (about half a second to two seconds)
+                val ready = CompletableDeferred<Unit>()
+                var frames = 0
+                val previewRequest = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(dummySurface)
+                    fillRawRequest(this, chars, manual, evIndex)
+                }.build()
+
+                sess.setRepeatingRequest(
+                    previewRequest,
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            session: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            frames++
+                            val ae = result.get(CaptureResult.CONTROL_AE_STATE)
+                            val af = result.get(CaptureResult.CONTROL_AF_STATE)
+                            val aeOk = manualAe || ae == null ||
+                                ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                                ae == CaptureResult.CONTROL_AE_STATE_LOCKED ||
+                                ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                            val afOk = manualAf || af == null ||
+                                (af != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN &&
+                                    af != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN)
+                            if (frames >= 8 && aeOk && afOk) ready.complete(Unit)
+                        }
+                    },
+                    handler
+                )
+                withTimeoutOrNull(2_500L) { ready.await() }
+                sess.stopRepeating()
             }
 
-            var capturedResult: TotalCaptureResult? = null
-            var dngSaved = false
-            var jpegSaved = !saveJpeg || jpegReader == null
+            // 2) The real shot
+            val stillRequest = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                .apply {
+                    addTarget(rawReader.surface)
+                    jpegReader?.let { addTarget(it.surface) }
+                    fillRawRequest(this, chars, manual, evIndex)
+                    set(CaptureRequest.JPEG_ORIENTATION, orientation)
+                    set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                }.build()
 
-            fun tryWriteDng() {
-                val res = capturedResult ?: return
-                if (dngSaved) return
-                val image = rawReader.acquireNextImage() ?: return
-                try {
-                    val dngValues = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, "RAW_$stamp.dng")
-                        put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
+            onShutter()
+
+            sess.capture(
+                stillRequest,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult
+                    ) {
+                        resultDef.complete(result)
                     }
-                    val uri = context.contentResolver.insert(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        dngValues
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure
+                    ) {
+                        resultDef.complete(null)
+                        rawImageDef.complete(null)
+                        jpegBytesDef.complete(null)
+                    }
+                },
+                handler
+            )
+
+            // 3) Save the files
+            val result = resultDef.await()
+            val rawImage = rawImageDef.await()
+            val jpegBytes = if (jpegReader != null) jpegBytesDef.await() else null
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US)
+                .format(System.currentTimeMillis())
+
+            try {
+                if (result != null && rawImage != null) {
+                    dngUri = saveDng(
+                        context, chars, result, rawImage, exifOrientationOf(orientation), stamp
                     )
-                    if (uri != null) {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            val creator = DngCreator(characteristics, res)
-                            creator.writeImage(out, image)
-                            creator.close()
-                        }
-                        primaryUri = uri
-                    }
-                    dngSaved = true
-                } finally {
-                    image.close()
                 }
-                if (dngSaved && jpegSaved) finishOnce()
+            } finally {
+                rawImage?.close()
             }
-
-            rawReader.setOnImageAvailableListener({ tryWriteDng() }, handler)
-
-            jpegReader?.setOnImageAvailableListener({ reader ->
-                if (jpegSaved) return@setOnImageAvailableListener
-                val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                try {
-                    val buf = img.planes[0].buffer
-                    val bytes = ByteArray(buf.remaining())
-                    buf.get(bytes)
-                    val jpgValues = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_$stamp.jpg")
-                        put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/ProCamera")
-                    }
-                    val uri = context.contentResolver.insert(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        jpgValues
-                    )
-                    if (uri != null) {
-                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                        if (primaryUri == null) primaryUri = uri
-                    }
-                    jpegSaved = true
-                } finally {
-                    img.close()
-                }
-                if (dngSaved && jpegSaved) finishOnce()
-            }, handler)
-
-            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    val targets = buildList {
-                        add(rawReader.surface)
-                        jpegReader?.surface?.let { add(it) }
-                    }
-                    device.createCaptureSession(targets, object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(session: CameraCaptureSession) {
-                            val reqBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                            reqBuilder.addTarget(rawReader.surface)
-                            jpegReader?.surface?.let { reqBuilder.addTarget(it) }
-                            reqBuilder.set(CaptureRequest.CONTROL_AWB_MODE, manual.awbMode)
-                            reqBuilder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evIndex)
-                            session.capture(
-                                reqBuilder.build(),
-                                object : CameraCaptureSession.CaptureCallback() {
-                                    override fun onCaptureCompleted(
-                                        session: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        result: TotalCaptureResult
-                                    ) {
-                                        capturedResult = result
-                                        tryWriteDng()
-                                    }
-
-                                    override fun onCaptureFailed(
-                                        session: CameraCaptureSession,
-                                        request: CaptureRequest,
-                                        failure: CaptureFailure
-                                    ) {
-                                        device.close()
-                                        finishOnce()
-                                    }
-                                },
-                                handler
-                            )
-                        }
-
-                        override fun onConfigureFailed(session: CameraCaptureSession) {
-                            device.close()
-                            finishOnce()
-                        }
-                    }, handler)
-                }
-
-                override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    finishOnce()
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    finishOnce()
-                }
-            }, handler)
+            if (jpegBytes != null) {
+                jpegUri = saveJpegBytes(context, jpegBytes, stamp)
+            }
         }
     } finally {
-        rawReader.close()
-        jpegReader?.close()
+        try { session?.close() } catch (_: Exception) {}
+        try { device?.close() } catch (_: Exception) {}
+        try { rawReader.close() } catch (_: Exception) {}
+        try { jpegReader?.close() } catch (_: Exception) {}
+        try { dummySurface.release() } catch (_: Exception) {}
+        try { texture.release() } catch (_: Exception) {}
+        thread.quitSafely()
+        // give the camera a moment to be fully released before CameraX takes it back
+        withContext(NonCancellable) { delay(150) }
     }
 
-    if (toast && primaryUri != null) {
-        withContext(Dispatchers.Main) {
-            val msg = if (saveJpeg) "Saved RAW + JPEG to Pictures/ProCamera" else "Saved RAW (.dng) to Pictures/ProCamera"
+    val primary = dngUri ?: jpegUri
+    withContext(Dispatchers.Main) {
+        if (primary == null) {
+            Toast.makeText(context, "RAW capture failed", Toast.LENGTH_SHORT).show()
+        } else if (toast) {
+            val msg = if (saveJpeg) {
+                "Saved RAW + JPEG to Pictures/ProCamera"
+            } else {
+                "Saved RAW (.dng) to Pictures/ProCamera"
+            }
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
-    primaryUri
+    primary
 }
 
 // ---------------------------------------------------------------------------
