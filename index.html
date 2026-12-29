@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Frances | ProCamera for Android</title>
+<meta name="description" content="Frances is building ProCamera, an Android camera app with manual controls, RAW capture and video, written in Kotlin.">
+<meta name="theme-color" content="#15141a">
+<link rel="icon" id="favicon" href="data:,">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..800&display=swap" rel="stylesheet">
+<style>
+:root{
+  --barrel:#15141a; --housing:#201e28; --ring:#3b3749;
+  --glass:#efedf5; --haze:#aaa5ba;
+  --violet:#a57cff; --amber:#ffd54f;
+  --gutter:clamp(18px,5vw,48px);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+[hidden]{display:none!important}
+html{scroll-behavior:smooth}
+body{background:var(--barrel);color:var(--glass);font:400 1.0625rem/1.6 Archivo,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--violet);text-underline-offset:3px}
+a:hover{color:var(--glass)}
+:focus-visible{outline:2px solid var(--amber);outline-offset:3px}
+.wrap{max-width:1080px;margin:0 auto;padding:0 var(--gutter)}
+h1,h2,h3{line-height:1.08;font-stretch:122%;font-weight:750;letter-spacing:-.015em}
+h2{font-size:clamp(1.8rem,4.5vw,2.6rem);margin-bottom:14px}
+h3{font-size:1.15rem;font-stretch:112%}
+p{max-width:62ch}
+.muted{color:var(--haze)}
+
+header.wrap{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-top:18px;padding-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px;color:var(--glass);text-decoration:none;font-weight:700;font-stretch:115%}
+.brand img{width:44px;height:44px;border-radius:12px}
+nav{display:flex;gap:22px}
+nav a{color:var(--haze);text-decoration:none;padding:6px 0}
+nav a:hover{color:var(--glass)}
+
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,340px);gap:clamp(32px,6vw,88px);align-items:center;padding-top:36px;padding-bottom:88px}
+.hero h1{font-size:clamp(2.5rem,6.6vw,4.6rem);font-stretch:125%;font-weight:800;margin-bottom:22px}
+.hero h1 span{display:block}
+.hero p{font-size:1.15rem;color:var(--haze);margin-bottom:14px}
+.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px}
+.btn{display:inline-block;padding:12px 22px;border-radius:999px;border:1.5px solid var(--ring);color:var(--glass);text-decoration:none;font-weight:650}
+.btn:hover{border-color:var(--glass)}
+.btn.primary{background:var(--violet);border-color:var(--violet);color:#160d2c}
+.btn.primary:hover{background:#bb9cff;border-color:#bb9cff;color:#160d2c}
+
+/* viewfinder */
+.camera{background:#000;border-radius:30px;padding:10px;border:1px solid var(--ring);width:100%;max-width:340px;justify-self:center}
+.toolbar{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px;padding:2px 4px 10px}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.tool{font-size:.8125rem;font-weight:650;padding:6px 9px;border-radius:999px;color:var(--haze);white-space:nowrap}
+.tool[aria-pressed="true"]{color:#000;background:var(--amber)}
+.screen{position:relative;border-radius:14px;overflow:hidden;aspect-ratio:3/4;background:#111}
+#view{display:block;width:100%;height:100%;touch-action:pan-y;cursor:crosshair}
+#overlay{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#hist{position:absolute;top:10px;right:10px;width:96px;height:48px;background:rgba(0,0,0,.55);border-radius:6px;pointer-events:none}
+#focusbox{position:absolute;width:62px;height:62px;margin:-31px 0 0 -31px;border:2px solid var(--amber);border-radius:6px;pointer-events:none;opacity:0}
+#focusbox.on{animation:focus 1.2s ease-out forwards}
+@keyframes focus{0%{opacity:1;transform:scale(1.4)}20%{transform:scale(1)}75%{opacity:1}100%{opacity:0}}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none}
+#flash.on{animation:flash .35s ease-out}
+@keyframes flash{0%{opacity:.95}100%{opacity:0}}
+.zooms{display:flex;justify-content:center;gap:10px;padding:12px 0 6px}
+.zooms button{width:44px;height:44px;border-radius:50%;font-size:.8125rem;font-weight:700}
+.zooms button[aria-pressed="true"]{background:rgba(255,255,255,.3);color:var(--amber)}
+.ev{display:flex;align-items:center;gap:12px;padding:0 10px 8px;font-size:.8125rem;font-variant-numeric:tabular-nums;color:var(--haze)}
+.ev input{flex:1;accent-color:var(--amber);min-width:0}
+.ev output{width:4.5ch;text-align:right;color:var(--glass)}
+.shutterrow{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;padding:4px 14px 6px}
+#thumb{width:46px;height:46px;border-radius:10px;border:1.5px solid var(--ring);overflow:hidden;display:block}
+#thumb img{width:100%;height:100%;object-fit:cover;display:block}
+#shutter{width:68px;height:68px;border-radius:50%;border:3px solid #fff;padding:4px}
+#shutter span{display:block;width:100%;height:100%;border-radius:50%;background:#fff;transition:transform .1s}
+#shutter:active span{transform:scale(.86)}
+.caption{max-width:380px;text-align:center;font-size:.875rem;color:var(--haze)}
+.viewcol{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;justify-items:center}
+
+section.block{border-top:1px solid var(--ring);padding-top:72px;padding-bottom:72px}
+.features{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:40px;margin-top:38px}
+.features h3{color:var(--violet);padding-bottom:12px}
+.features ul{list-style:none}
+.features li{padding:13px 0;border-top:1px solid var(--ring)}
+.features li strong{display:block;font-weight:700}
+.features li span{display:block;color:var(--haze);font-size:.95rem;line-height:1.5}
+
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:48px;align-items:start}
+dl{display:grid;grid-template-columns:auto 1fr;column-gap:0}
+dt,dd{padding:11px 0;border-bottom:1px solid var(--ring)}
+dt{color:var(--haze);padding-right:28px}
+dd{font-weight:600}
+.code{margin:18px 0;background:#0c0b10;border:1px solid var(--ring);border-radius:14px;padding:16px 18px}
+.code pre{font:400 .875rem/1.7 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-all}
+.code button{margin-top:12px;font-size:.875rem;font-weight:650;border:1.5px solid var(--ring);border-radius:999px;padding:6px 16px}
+.code button:hover{border-color:var(--glass)}
+
+#repos{list-style:none;margin-top:28px}
+#repos li{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 24px;padding:22px 0;border-top:1px solid var(--ring)}
+#repos a{font-size:1.3rem;font-weight:750;font-stretch:115%;overflow-wrap:anywhere}
+#repos p{grid-column:1/-1;color:var(--haze)}
+#repos .lang{color:var(--haze);font-size:.95rem;align-self:center}
+
+footer.wrap{border-top:1px solid var(--ring);padding-top:56px;padding-bottom:56px}
+footer .btn{margin-top:22px}
+footer small{display:block;margin-top:40px;color:var(--haze);font-size:.875rem}
+
+@media (max-width:820px){
+  .hero,.split{grid-template-columns:minmax(0,1fr)}
+  .hero{padding-top:20px;padding-bottom:64px}
+  .features{grid-template-columns:minmax(0,1fr)}
+  nav a.opt{display:none}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  #flash.on{animation:none}
+  #focusbox.on{animation:hold 1.2s steps(1,end) forwards}
+  @keyframes hold{0%{opacity:1}100%{opacity:0}}
+}
+</style>
+</head>
+<body>
+
+<header class="wrap">
+  <a class="brand" href="#top"><img id="logo" src="data:image/webp;base64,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" alt="ProCamera app icon" width="44" height="44">Frances</a>
+  <nav aria-label="Main">
+    <a href="#features">Features</a>
+    <a class="opt" href="#build">Build it</a>
+    <a href="#code">Code</a>
+  </nav>
+</header>
+
+<main id="top">
+  <div class="wrap hero">
+    <div>
+      <h1><span>I'm Frances.</span> I'm building a pro camera for Android.</h1>
+      <p>ProCamera puts exposure, focus, white balance and RAW capture in your hands.</p>
+      <p>I'm learning Android by building it, one feature at a time.</p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/bossfrance22-design/ProCamera">View ProCamera on GitHub</a>
+        <a class="btn" href="https://github.com/bossfrance22-design">My GitHub profile</a>
+      </div>
+    </div>
+
+    <div class="viewcol">
+      <div class="camera" role="group" aria-label="Interactive viewfinder demo">
+        <div class="toolbar">
+          <button class="tool" id="gridBtn" aria-pressed="false">Grid off</button>
+          <button class="tool" id="peakBtn" aria-pressed="false">Peaking</button>
+          <button class="tool" id="zebraBtn" aria-pressed="false">Zebra</button>
+          <button class="tool" id="histBtn" aria-pressed="true">Histogram</button>
+        </div>
+        <div class="screen">
+          <canvas id="view" width="360" height="480" role="img" aria-label="A drawn sunset over water, used as the demo scene. Tap to focus."></canvas>
+          <canvas id="overlay" width="360" height="480" aria-hidden="true"></canvas>
+          <canvas id="hist" width="96" height="48" aria-hidden="true"></canvas>
+          <div id="focusbox"></div>
+          <div id="flash"></div>
+        </div>
+        <div class="zooms" role="group" aria-label="Zoom">
+          <button data-z="0.6" aria-pressed="false">0.6×</button>
+          <button data-z="1" aria-pressed="true">1×</button>
+          <button data-z="2" aria-pressed="false">2×</button>
+        </div>
+        <label class="ev">EV
+          <input id="ev" type="range" min="-2" max="2" step="0.1" value="0">
+          <output id="evOut">0.0</output>
+        </label>
+        <div class="shutterrow">
+          <a id="thumb" download="viewfinder-demo.png" aria-label="Save your last demo shot" hidden><img alt=""></a>
+          <button id="shutter" style="grid-column:2" aria-label="Take a demo photo"><span></span></button>
+        </div>
+      </div>
+      <p class="caption" id="status" aria-live="polite">A browser demo of the controls. Tap the scene, then take a shot.</p>
+    </div>
+  </div>
+
+  <section class="block wrap" id="features">
+    <h2>What ProCamera does</h2>
+    <p class="muted">Some controls depend on what your phone's camera hardware supports. The app's Info screen shows what yours has.</p>
+    <div class="features">
+      <div>
+        <h3>Capture</h3>
+        <ul>
+          <li><strong>Photos</strong><span>4:3 or 16:9, with a 3 s or 10 s self-timer</span></li>
+          <li><strong>RAW</strong><span>DNG, or RAW plus JPEG, on supported lenses</span></li>
+          <li><strong>Video</strong><span>720p or 1080p, with pause and resume</span></li>
+          <li><strong>Burst</strong><span>Slide the shutter right and hold</span></li>
+        </ul>
+      </div>
+      <div>
+        <h3>Control</h3>
+        <ul>
+          <li><strong>Exposure</strong><span>ISO, shutter speed and EV compensation</span></li>
+          <li><strong>Focus</strong><span>Manual distance, tap to focus, AE/AF lock</span></li>
+          <li><strong>Lenses and zoom</strong><span>Zoom stops, scrubbing and pinch to zoom</span></li>
+          <li><strong>Presets</strong><span>Tap to apply, long-press to save</span></li>
+        </ul>
+      </div>
+      <div>
+        <h3>Assist</h3>
+        <ul>
+          <li><strong>Focus peaking</strong><span>Highlights the edges that are sharp</span></li>
+          <li><strong>Zebra stripes</strong><span>Warns you where highlights are clipping</span></li>
+          <li><strong>Live histogram</strong><span>Shows how your brightness is spread</span></li>
+          <li><strong>Grids</strong><span>3×3, 4×4, golden ratio and center</span></li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="block wrap split" id="build">
+    <div>
+      <h2>How it's made</h2>
+      <dl>
+        <dt>Language</dt><dd>Kotlin</dd>
+        <dt>Interface</dt><dd>Jetpack Compose, Material 3</dd>
+        <dt>Camera</dt><dd>CameraX 1.5.0 with Camera2 interop</dd>
+        <dt>Runs on</dt><dd>Android 10 and newer</dd>
+        <dt>License</dt><dd>GPL-3.0</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>Build it yourself</h2>
+      <p class="muted">Clone the project, open it in Android Studio, let Gradle sync, then run it on a real phone.</p>
+      <div class="code">
+        <pre id="cmd">git clone https://github.com/bossfrance22-design/ProCamera.git</pre>
+        <button id="copy">Copy command</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="block wrap" id="code">
+    <h2>My code</h2>
+    <p class="muted">Public repositories on my GitHub, most recently updated first.</p>
+    <ul id="repos">
+      <li>
+        <a href="https://github.com/bossfrance22-design/ProCamera">ProCamera</a>
+        <span class="lang">Kotlin</span>
+        <p>Android camera app with manual controls, RAW capture and video.</p>
+      </li>
+    </ul>
+  </section>
+</main>
+
+<footer class="wrap">
+  <h2>Want to help?</h2>
+  <p class="muted">Fork ProCamera and send a pull request. Bug reports from other phones are useful too.</p>
+  <a class="btn primary" href="https://github.com/bossfrance22-design/ProCamera/fork">Fork ProCamera</a>
+  <small>© <span id="year">2026</span> Frances</small>
+</footer>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  $('favicon').href = $('logo').src;
+  $('year').textContent = new Date().getFullYear();
+
+  /* ---------- demo scene, drawn once at high resolution ---------- */
+  const W = 360, H = 480;
+  const scene = document.createElement('canvas');
+  scene.width = 1200; scene.height = 1600;
+  (function paint(){
+    const g = scene.getContext('2d');
+    let seed = 7;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const sky = g.createLinearGradient(0, 0, 0, 940);
+    sky.addColorStop(0, '#1d1a45'); sky.addColorStop(.5, '#6b4a8e');
+    sky.addColorStop(.8, '#d8788a'); sky.addColorStop(1, '#ffc58a');
+    g.fillStyle = sky; g.fillRect(0, 0, 1200, 940);
+    g.fillStyle = 'rgba(255,255,255,.7)';
+    for (let i = 0; i < 90; i++) g.fillRect(rnd()*1200, rnd()*430, 3, 3);
+    const glow = g.createRadialGradient(650, 800, 30, 650, 800, 300);
+    glow.addColorStop(0, 'rgba(255,230,180,.85)'); glow.addColorStop(1, 'rgba(255,200,140,0)');
+    g.fillStyle = glow; g.fillRect(300, 450, 700, 490);
+    g.fillStyle = '#fff6df'; g.beginPath(); g.arc(650, 800, 78, 0, 7); g.fill();
+    const ridge = (pts, color) => {
+      g.fillStyle = color; g.beginPath(); g.moveTo(pts[0][0], 940);
+      pts.forEach(p => g.lineTo(p[0], p[1])); g.lineTo(pts[pts.length-1][0], 940); g.fill();
+    };
+    ridge([[0,760],[130,700],[260,790],[380,745],[520,880],[600,940]], '#4b3566');
+    ridge([[730,940],[820,860],[940,780],[1050,835],[1200,720]], '#4b3566');
+    ridge([[0,850],[170,820],[330,905],[440,940]], '#2c2145');
+    ridge([[860,940],[1000,880],[1110,895],[1200,850]], '#2c2145');
+    const sea = g.createLinearGradient(0, 940, 0, 1600);
+    sea.addColorStop(0, '#b4677f'); sea.addColorStop(.25, '#4a3a6c'); sea.addColorStop(1, '#141230');
+    g.fillStyle = sea; g.fillRect(0, 940, 1200, 660);
+    for (let i = 0; i < 260; i++) {
+      const y = 946 + Math.pow(rnd(), 1.5) * 640, near = (y - 940) / 660;
+      const inSun = i % 2 === 0;
+      const x = inSun ? 650 + (rnd()-.5) * (130 + near*420) : rnd()*1200;
+      g.fillStyle = inSun ? 'rgba(255,222,170,' + (.85 - near*.5) + ')' : 'rgba(190,160,235,.22)';
+      g.fillRect(x - 25, y, 14 + rnd()*60*(.4+near), 2 + near*6);
+    }
+    g.strokeStyle = '#0d0a18'; g.fillStyle = '#0d0a18'; g.lineWidth = 7;
+    g.beginPath(); g.moveTo(455, 1010); g.lineTo(565, 1010); g.lineTo(540, 1036); g.lineTo(478, 1036); g.fill();
+    g.beginPath(); g.moveTo(510, 1010); g.lineTo(510, 905); g.stroke();
+    g.beginPath(); g.moveTo(516, 910); g.lineTo(560, 995); g.lineTo(516, 995); g.fill();
+  })();
+
+  /* ---------- viewfinder ---------- */
+  const view = $('view'), vg = view.getContext('2d', {willReadFrequently:true});
+  const over = $('overlay'), og = over.getContext('2d');
+  const hg = $('hist').getContext('2d');
+  const grids = ['off', '3×3', '4×4', 'Golden', 'Center'];
+  const state = {zoom:1, ev:0, grid:0, peak:false, zebra:false, hist:true};
+
+  function render(){
+    const k = 0.6 / state.zoom, sw = 1200*k, sh = 1600*k;
+    const sx = (1200 - sw) * .5, sy = Math.min(1600 - sh, Math.max(0, 880 - sh/2));
+    vg.drawImage(scene, sx, sy, sw, sh, 0, 0, W, H);
+    const img = vg.getImageData(0, 0, W, H), d = img.data;
+    const gain = Math.pow(2, state.ev), luma = new Uint8Array(W*H), bins = new Array(48).fill(0);
+    for (let i = 0, p = 0; p < W*H; i += 4, p++) {
+      d[i] *= gain; d[i+1] *= gain; d[i+2] *= gain;   /* clamped automatically */
+      const l = .2126*d[i] + .7152*d[i+1] + .0722*d[i+2];
+      luma[p] = l; bins[Math.min(47, l*48/256 | 0)]++;
+    }
+    if (state.zebra || state.peak) {
+      for (let y = 0; y < H-1; y++) for (let x = 0; x < W-1; x++) {
+        const p = y*W + x, i = p*4;
+        if (state.zebra && luma[p] > 248 && ((x + y) % 10) < 5) { d[i] = d[i+1] = d[i+2] = 20; }
+        if (state.peak && Math.abs(luma[p]-luma[p+1]) + Math.abs(luma[p]-luma[p+W]) > 45) { d[i] = 0; d[i+1] = 229; d[i+2] = 255; }
+      }
+    }
+    vg.putImageData(img, 0, 0);
+    hg.clearRect(0, 0, 96, 48); hg.fillStyle = '#efedf5';
+    const max = Math.max(...bins);
+    bins.forEach((n, i) => { const h = Math.sqrt(n/max)*44; hg.fillRect(i*2, 48-h, 2, h); });
+  }
+
+  let queued = false;
+  const update = () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; render(); }); } };
+
+  function drawGrid(){
+    og.clearRect(0, 0, W, H);
+    og.strokeStyle = 'rgba(255,255,255,.6)'; og.lineWidth = 1;
+    const line = (a,b,c,e) => { og.beginPath(); og.moveTo(a,b); og.lineTo(c,e); og.stroke(); };
+    const at = f => { line(W*f, 0, W*f, H); line(0, H*f, W, H*f); };
+    if (state.grid === 1) [1/3, 2/3].forEach(at);
+    if (state.grid === 2) [.25, .5, .75].forEach(at);
+    if (state.grid === 3) [.382, .618].forEach(at);
+    if (state.grid === 4) { line(W/2-24, H/2, W/2+24, H/2); line(W/2, H/2-24, W/2, H/2+24); }
+  }
+
+  $('gridBtn').addEventListener('click', e => {
+    state.grid = (state.grid + 1) % grids.length;
+    e.currentTarget.textContent = 'Grid ' + grids[state.grid];
+    e.currentTarget.setAttribute('aria-pressed', state.grid > 0);
+    drawGrid();
+  });
+  [['peakBtn','peak'], ['zebraBtn','zebra'], ['histBtn','hist']].forEach(([id, key]) => {
+    $(id).addEventListener('click', () => {
+      state[key] = !state[key];
+      $(id).setAttribute('aria-pressed', state[key]);
+      $('hist').hidden = !state.hist;
+      if (key === 'zebra' && state.zebra) $('status').textContent = 'Zebra is on. Raise EV to see where highlights clip.';
+      update();
+    });
+  });
+
+  const zoomBtns = document.querySelectorAll('.zooms button');
+  function setZoom(z){
+    state.zoom = Math.min(2, Math.max(.6, z));
+    zoomBtns.forEach(b => b.setAttribute('aria-pressed', Math.abs(+b.dataset.z - state.zoom) < .05));
+    update();
+  }
+  zoomBtns.forEach(b => b.addEventListener('click', () => setZoom(+b.dataset.z)));
+
+  $('ev').addEventListener('input', e => {
+    state.ev = +e.target.value;
+    $('evOut').textContent = (state.ev > 0 ? '+' : '') + state.ev.toFixed(1);
+    update();
+  });
+
+  /* tap to focus, two fingers to zoom */
+  const fingers = new Map();
+  let pinch = null, pinched = false;
+  const spread = () => { const [a,b] = [...fingers.values()]; return Math.hypot(a.x-b.x, a.y-b.y); };
+  view.addEventListener('pointerdown', e => {
+    fingers.set(e.pointerId, {x:e.clientX, y:e.clientY, x0:e.clientX, y0:e.clientY});
+    if (fingers.size === 2) { pinch = {d:spread(), z:state.zoom}; pinched = true; }
+  });
+  view.addEventListener('pointermove', e => {
+    const f = fingers.get(e.pointerId);
+    if (!f) return;
+    f.x = e.clientX; f.y = e.clientY;
+    if (pinch && fingers.size === 2 && pinch.d > 0) setZoom(pinch.z * spread() / pinch.d);
+  });
+  function lift(e){
+    const f = fingers.get(e.pointerId);
+    if (!f) return;
+    fingers.delete(e.pointerId);
+    if (e.type === 'pointerup' && !pinched && Math.hypot(f.x-f.x0, f.y-f.y0) < 10) {
+      const r = view.getBoundingClientRect(), box = $('focusbox');
+      box.style.left = (e.clientX - r.left) + 'px';
+      box.style.top = (e.clientY - r.top) + 'px';
+      box.classList.remove('on'); void box.offsetWidth; box.classList.add('on');
+    }
+    if (fingers.size < 2) pinch = null;
+    if (!fingers.size) pinched = false;
+  }
+  ['pointerup','pointercancel','pointerleave'].forEach(t => view.addEventListener(t, lift));
+
+  $('shutter').addEventListener('click', () => {
+    render();
+    const url = view.toDataURL('image/png'), thumb = $('thumb');
+    thumb.href = url; thumb.querySelector('img').src = url; thumb.hidden = false;
+    const flash = $('flash');
+    flash.classList.remove('on'); void flash.offsetWidth; flash.classList.add('on');
+    $('status').textContent = 'Shot taken. Tap the thumbnail to save it.';
+  });
+
+  render();
+
+  /* ---------- copy button ---------- */
+  $('copy').addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText($('cmd').textContent);
+      $('copy').textContent = 'Copied';
+    } catch {
+      getSelection().selectAllChildren($('cmd'));
+      $('copy').textContent = 'Selected, now copy it';
+    }
+    setTimeout(() => $('copy').textContent = 'Copy command', 2000);
+  });
+
+  /* ---------- live repo list; the ProCamera entry above stays if this fails ---------- */
+  fetch('https://api.github.com/users/bossfrance22-design/repos?sort=updated&per_page=12')
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(all => {
+      const own = all.filter(r => !r.fork && r.html_url.startsWith('https://github.com/'));
+      if (!own.length) return;
+      const el = (tag, text, cls) => { const n = document.createElement(tag); n.textContent = text; if (cls) n.className = cls; return n; };
+      $('repos').replaceChildren(...own.map(r => {
+        const li = document.createElement('li'), a = el('a', r.name);
+        a.href = r.html_url;
+        li.append(a, el('span', r.language || '', 'lang'));
+        const about = r.description || (r.name.toLowerCase() === 'procamera' ? 'Android camera app with manual controls, RAW capture and video.' : '');
+        if (about) li.append(el('p', about));
+        return li;
+      }));
+    })
+    .catch(() => {});
+})();
+</script>
+</body>
+</html>
